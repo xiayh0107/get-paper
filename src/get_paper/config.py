@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from get_paper.user_config import (
+    UserConfig,
+    resolve_effective_ncbi_auth,
+    resolve_effective_openalex_auth,
+)
 
 CONFIG_FILENAME = "literature.yml"
 
@@ -53,17 +58,55 @@ class OpenAlexSourceConfig(BaseModel):
     filters: dict[str, Any] = Field(default_factory=dict)
     requests_per_second: float = Field(default=5.0, gt=0.0, le=10.0)
 
-    def resolved_mailto(self) -> str | None:
-        return self.mailto or os.environ.get("OPENALEX_MAILTO")
+    def resolved_mailto(self, user_config: UserConfig | None = None) -> str | None:
+        return resolve_effective_openalex_auth(
+            project_mailto=self.mailto,
+            project_api_key_env=self.api_key_env,
+            project_rps=self.requests_per_second,
+            user_config=user_config,
+        ).mailto
 
-    def resolved_api_key(self) -> str | None:
-        return os.environ.get(self.api_key_env)
+    def resolved_api_key(self, user_config: UserConfig | None = None) -> str | None:
+        return resolve_effective_openalex_auth(
+            project_mailto=self.mailto,
+            project_api_key_env=self.api_key_env,
+            project_rps=self.requests_per_second,
+            user_config=user_config,
+        ).api_key
+
+
+class PubMedSourceConfig(BaseModel):
+    enabled: bool = False
+    query: str = ""
+    since: int | None = Field(default=None, ge=1800, le=2100)
+    until: int | None = Field(default=None, ge=1800, le=2100)
+    document_types: list[str] = Field(default_factory=list)
+    email: str | None = None
+    api_key_env: str = "NCBI_API_KEY"
+    requests_per_second: float | None = Field(default=None, gt=0.0, le=10.0)
+
+    def resolved_email(self, user_config: UserConfig | None = None) -> str | None:
+        return resolve_effective_ncbi_auth(
+            project_email=self.email,
+            api_key_env=self.api_key_env,
+            project_rps=self.requests_per_second,
+            user_config=user_config,
+        ).email
+
+    def resolved_api_key(self, user_config: UserConfig | None = None) -> str | None:
+        return resolve_effective_ncbi_auth(
+            project_email=self.email,
+            api_key_env=self.api_key_env,
+            project_rps=self.requests_per_second,
+            user_config=user_config,
+        ).api_key
 
 
 class SourcesConfig(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     openalex: OpenAlexSourceConfig = Field(default_factory=OpenAlexSourceConfig)
+    pubmed: PubMedSourceConfig = Field(default_factory=PubMedSourceConfig)
 
     def extra_enabled_sources(self) -> list[str]:
         extra = self.model_extra or {}
@@ -172,7 +215,7 @@ def render_default_config(
     mailto_line = (
         f'    mailto: "{mailto}"\n'
         if mailto
-        else '    # mailto: "you@university.edu"  # Recommended for OpenAlex Polite Pool (or set OPENALEX_MAILTO)\n'
+        else '    # mailto: "you@university.edu"  # Or set globally via `get-paper config init` (~/.config/get-paper/config.toml)\n'
     )
 
     return f"""project: "{project}"

@@ -134,6 +134,20 @@ CREATE TABLE IF NOT EXISTS dedup_candidates (
   FOREIGN KEY (paper_id_b) REFERENCES papers(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS paper_fulltexts (
+  paper_id TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'none',
+  access_type TEXT NOT NULL DEFAULT 'none',
+  content_format TEXT NOT NULL DEFAULT 'none',
+  local_path TEXT,
+  sha256 TEXT,
+  char_count INTEGER NOT NULL DEFAULT 0,
+  entitlement_note TEXT NOT NULL DEFAULT '',
+  fetched_at TEXT NOT NULL,
+  FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_paper_identifiers_paper_id ON paper_identifiers(paper_id);
 CREATE INDEX IF NOT EXISTS idx_papers_year ON papers(publication_year);
 CREATE INDEX IF NOT EXISTS idx_papers_citekey ON papers(citekey);
@@ -142,3 +156,4 @@ CREATE INDEX IF NOT EXISTS idx_citation_edges_cited ON citation_edges(cited_pape
 CREATE INDEX IF NOT EXISTS idx_extractions_paper_schema ON extractions(paper_id, schema_name);
 CREATE INDEX IF NOT EXISTS idx_sync_runs_started ON sync_runs(started_at);
 CREATE INDEX IF NOT EXISTS idx_dedup_candidates_status ON dedup_candidates(status);
+CREATE INDEX IF NOT EXISTS idx_paper_fulltexts_status ON paper_fulltexts(status);

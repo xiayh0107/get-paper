@@ -18,6 +18,7 @@ from get_paper.models import (
     CitationEdgeRecord,
     DedupCandidate,
     ExtractionRecord,
+    FullTextRecord,
     Identifier,
     PaperDecision,
     PaperRecord,
@@ -138,10 +139,11 @@ class Repository:
             return self.get_paper(row["id"])
 
         doi_norm = re.sub(r"^https?://(dx\.)?doi\.org/", "", cleaned, flags=re.IGNORECASE).lower()
+        pmid_norm = re.sub(r"^pmid:\s*", "", cleaned, flags=re.IGNORECASE).strip()
         for id_type, val in (
             ("doi", doi_norm),
             ("openalex_id", cleaned.removeprefix("https://openalex.org/")),
-            ("pmid", cleaned),
+            ("pmid", pmid_norm),
         ):
             pid = self.find_paper_id_by_identifier(id_type, val)
             if pid:
@@ -552,6 +554,37 @@ class Repository:
 
         # Re-point extractions
         conn.execute("UPDATE extractions SET paper_id = ? WHERE paper_id = ?", (keep_id, drop_id))
+
+        # Preserve fetched full-text record if keep lacked one
+        keep_ft = conn.execute(
+            "SELECT status FROM paper_fulltexts WHERE paper_id = ?", (keep_id,)
+        ).fetchone()
+        drop_ft = conn.execute(
+            "SELECT * FROM paper_fulltexts WHERE paper_id = ?", (drop_id,)
+        ).fetchone()
+        if drop_ft is not None and (keep_ft is None or keep_ft["status"] != "fetched"):
+            conn.execute("DELETE FROM paper_fulltexts WHERE paper_id = ?", (keep_id,))
+            conn.execute(
+                """
+                INSERT INTO paper_fulltexts (
+                  paper_id, status, source, access_type, content_format,
+                  local_path, sha256, char_count, entitlement_note, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    keep_id,
+                    drop_ft["status"],
+                    drop_ft["source"],
+                    drop_ft["access_type"],
+                    drop_ft["content_format"],
+                    drop_ft["local_path"],
+                    drop_ft["sha256"],
+                    drop_ft["char_count"],
+                    drop_ft["entitlement_note"],
+                    drop_ft["fetched_at"],
+                ),
+            )
+        conn.execute("DELETE FROM paper_fulltexts WHERE paper_id = ?", (drop_id,))
 
         # Preserve human decision if drop had one and keep didn't
         keep_dec = conn.execute(
@@ -1064,3 +1097,90 @@ class Repository:
             conn.commit()
             return True
         raise ValueError(f"Unsupported dedup resolution action: {action}")
+
+    # ------------------------------------------------------------------
+    # Full-text records & abstract backfill
+    # ------------------------------------------------------------------
+
+    def update_paper_abstract_if_missing(self, paper_id: str, abstract: str, source: str) -> bool:
+        """Backfill paper.abstract ONLY when currently missing in SQLite."""
+        cleaned = abstract.strip()
+        if not cleaned:
+            return False
+        conn = self.connect()
+        cur = conn.execute(
+            """
+            UPDATE papers
+            SET abstract = ?, abstract_source = ?, updated_at = ?
+            WHERE id = ? AND (abstract IS NULL OR TRIM(abstract) = '')
+            """,
+            (cleaned, source, utc_now_iso(), paper_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+    def upsert_fulltext(self, rec: FullTextRecord) -> None:
+        conn = self.connect()
+        conn.execute(
+            """
+            INSERT INTO paper_fulltexts (
+              paper_id, status, source, access_type, content_format,
+              local_path, sha256, char_count, entitlement_note, fetched_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(paper_id) DO UPDATE SET
+              status = excluded.status,
+              source = excluded.source,
+              access_type = excluded.access_type,
+              content_format = excluded.content_format,
+              local_path = excluded.local_path,
+              sha256 = excluded.sha256,
+              char_count = excluded.char_count,
+              entitlement_note = excluded.entitlement_note,
+              fetched_at = excluded.fetched_at
+            """,
+            (
+                rec.paper_id,
+                rec.status,
+                rec.source,
+                rec.access_type,
+                rec.content_format,
+                rec.local_path,
+                rec.sha256,
+                rec.char_count,
+                rec.entitlement_note,
+                rec.fetched_at,
+            ),
+        )
+        conn.commit()
+
+    def _row_to_fulltext(self, row: sqlite3.Row) -> FullTextRecord:
+        return FullTextRecord(
+            paper_id=row["paper_id"],
+            status=row["status"],
+            source=row["source"],
+            access_type=row["access_type"],
+            content_format=row["content_format"],
+            local_path=row["local_path"],
+            sha256=row["sha256"],
+            char_count=row["char_count"],
+            entitlement_note=row["entitlement_note"],
+            fetched_at=row["fetched_at"],
+        )
+
+    def get_fulltext(self, paper_id: str) -> FullTextRecord | None:
+        conn = self.connect()
+        row = conn.execute(
+            "SELECT * FROM paper_fulltexts WHERE paper_id = ?", (paper_id,)
+        ).fetchone()
+        return self._row_to_fulltext(row) if row else None
+
+    def list_fulltexts(self, status: str | None = None) -> list[FullTextRecord]:
+        conn = self.connect()
+        if status:
+            rows = conn.execute(
+                "SELECT * FROM paper_fulltexts WHERE status = ? ORDER BY fetched_at DESC",
+                (status,),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM paper_fulltexts ORDER BY fetched_at DESC").fetchall()
+        return [self._row_to_fulltext(r) for r in rows]

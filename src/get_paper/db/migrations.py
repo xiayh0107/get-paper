@@ -5,7 +5,24 @@ from __future__ import annotations
 import importlib.resources
 import sqlite3
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+MIGRATION_V1_TO_V2 = """
+CREATE TABLE IF NOT EXISTS paper_fulltexts (
+  paper_id TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'none',
+  access_type TEXT NOT NULL DEFAULT 'none',
+  content_format TEXT NOT NULL DEFAULT 'none',
+  local_path TEXT,
+  sha256 TEXT,
+  char_count INTEGER NOT NULL DEFAULT 0,
+  entitlement_note TEXT NOT NULL DEFAULT '',
+  fetched_at TEXT NOT NULL,
+  FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_paper_fulltexts_status ON paper_fulltexts(status);
+"""
 
 
 def load_schema_sql() -> str:
@@ -19,6 +36,10 @@ def apply_migrations(conn: sqlite3.Connection) -> None:
     current = conn.execute("PRAGMA user_version;").fetchone()[0]
     if current == 0:
         conn.executescript(load_schema_sql())
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+        conn.commit()
+    elif current == 1:
+        conn.executescript(MIGRATION_V1_TO_V2)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
         conn.commit()
     elif current > SCHEMA_VERSION:

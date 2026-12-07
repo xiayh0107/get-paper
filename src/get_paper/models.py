@@ -86,6 +86,24 @@ class EntitlementStatus(BaseModel):
     reason: str = ""
 
 
+FullTextStatusType = Literal[
+    "fetched", "entitlement_denied", "not_found", "policy_restricted", "failed"
+]
+
+
+class FullTextRecord(BaseModel):
+    paper_id: str
+    status: FullTextStatusType
+    source: str = "none"
+    access_type: str = "none"
+    content_format: str = "none"
+    local_path: str | None = None
+    sha256: str | None = None
+    char_count: int = 0
+    entitlement_note: str = ""
+    fetched_at: str = Field(default_factory=utc_now_iso)
+
+
 class ExtractionClaim(BaseModel):
     claim: str = Field(min_length=1)
     evidence: str = Field(min_length=1)
