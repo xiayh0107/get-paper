@@ -1,4 +1,4 @@
-# get-paper — Literature as Code (OpenAlex CLI + Agent Skill)
+# get-paper — Literature as Code (OpenAlex + PubMed CLI & Agent Skill)
 
 [![CI](https://github.com/xiayh0107/get-paper/actions/workflows/ci.yml/badge.svg)](https://github.com/xiayh0107/get-paper/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
@@ -12,7 +12,7 @@
 
 ## Why Deterministic CLI + Lightweight Skill?
 
-- **Deterministic Python CLI**: Owns OpenAlex cursor pagination, inverted-index abstract reconstruction, Polite Pool rate limiting, policy-aware SHA-256 disk caching, 5-tier cross-source deduplication, SQLite `Run` audit trails, multi-signal BM25 reading queues, 50-ID batch citation graph expansion (`.graphml`), BibTeX export, JSON Schema validation, and citation-grounding verification — with **zero LLM API keys required**.
+- **Deterministic Python CLI**: Owns OpenAlex & NCBI PubMed E-utilities retrieval (including MeSH/PICO queries and PMID lookup), inverted-index/XML abstract parsing, Polite Pool & NCBI rate limiting, policy-aware SHA-256 disk caching, 5-tier cross-source deduplication, SQLite `Run` audit trails, multi-signal BM25 reading queues, compliant full-text retrieval (Local PDFs, Europe PMC, Elsevier ScienceDirect, Wiley TDM, Springer Nature JATS, OA), 50-ID batch citation graph expansion (`.graphml`), BibTeX export, JSON Schema validation, external bibliography fabrication audits (`review refs`), and numerical claim verification (`review claim`) — with **zero LLM API keys required**.
 - **Publishable Agent Skill (`skills/get-paper/`)**: Guides Antigravity, Claude Code, Codex, or Cursor through **Plan → Execute → Interpret → Calibrate**, using the host Agent's own intelligence for semantic extraction while the CLI enforces schema validation, anti-hallucination guardrails, and `reviewed_by_human` persistence.
 
 ---
@@ -30,11 +30,32 @@ pipx install get-paper
 # pip install get-paper
 ```
 
-Set your email once for OpenAlex's faster **Polite Pool**:
+Set your OpenAlex credentials and email once in the private XDG user config (`~/.config/get-paper/config.toml`, `chmod 600` — kept strictly outside Git and `~/.zshrc`):
 
 ```bash
-export OPENALEX_MAILTO="you@university.edu"
+# Create ~/.config/get-paper/config.toml (chmod 600)
+get-paper config init
+
+# Set values interactively or via CLI (secret keys prompt securely without shell history)
+get-paper config set openalex.mailto "you@university.edu"
+get-paper config set openalex.api_key
+# Optional: PubMed E-utilities free key (raises NCBI limit from 3 to 10 req/s)
+get-paper config set ncbi.api_key
+# Optional: institutional full-text TDM credentials (campus IP or insttoken)
+get-paper config set elsevier.api_key
+# get-paper config set elsevier.insttoken   # only needed off-campus
+get-paper config set wiley.tdm_token
+get-paper config set springer.api_key       # free /openaccess/jats (add springer.api_metric for TDM /xmldata/jats)
+
+# Optional: selectable browser channel for remaining institutional PDF gaps
+get-paper config set browser.mode agent            # agent | opencli | system | zotero
+get-paper config set browser.app "Google Chrome"   # Arc | Safari | Firefox | Microsoft Edge | Brave Browser
+get-paper config set browser.downloads_dir "~/Downloads"
+# Inspect effective auth sources & browser prefs (secrets masked by default)
+get-paper config show
 ```
+
+> Environment variables (`OPENALEX_API_KEY`, `OPENALEX_MAILTO`) and `GET_PAPER_CONFIG` / `XDG_CONFIG_HOME` are also supported for CI or per-session overrides. Precedence: CLI flag > env var > project `literature.yml` (non-secret fields) > `~/.config/get-paper/config.toml`.
 
 ### 2. Install the Companion Agent Skill
 
@@ -78,8 +99,19 @@ get-paper sync
 # 4. Generate tiered reading queue (must_read / skim / check_entitlement / skip)
 get-paper queue --top 30
 
+# 4b. (Optional) Fetch compliant full texts via local pdfs/, Europe PMC, Elsevier, Wiley, Springer Nature, & OA
+#     Note: set `policy_profile.allow_full_text_mining: entitlement_required` in literature.yml
+#     to enable institutional ScienceDirect / Wiley / Springer TDM retrieval for subscribed non-OA articles.
+get-paper fetch --tier must_read
+# Optional: inspect remaining non-API gaps, open in your chosen browser, and auto-ingest downloaded/Zotero PDFs (zero renaming!)
+get-paper gaps list --tier must_read
+get-paper gaps open --browser "Google Chrome" --limit 5
+get-paper fetch --source local_pdf --pdfs-dir ~/Downloads --tier all
+# Or recursively ingest from Zotero storage:
+# get-paper fetch --source local_pdf --pdfs-dir ~/Zotero/storage --recursive --tier all
+
 # 5. Prepare schema-annotated batch for Agent extraction, validate & apply results
-get-paper extract prepare --tier must_read --batch-size 10 --json
+get-paper extract prepare --tier must_read --batch-size 10 --include-full-text --json
 get-paper extract apply --input extracted.json --model my-agent-model
 # After human edits to outputs/review_matrix.csv, sync reviewed_by_human=1 back:
 get-paper extract import-csv
@@ -87,9 +119,12 @@ get-paper extract import-csv
 # 6. Expand bounded seed-based citation graph -> graphs/citation_graph.graphml
 get-paper graph --depth 2 --max-nodes 500
 
-# 7. Audit uncertainty, verify draft citations, and run weekly incremental digests
+# 7. Audit uncertainty, verify draft citations/claims, audit external .bib files, and watch weekly
 get-paper audit
 get-paper review verify outputs/related_work_draft.md
+get-paper review refs references.bib
+get-paper review claim --ref 37292480 --claim "LLMs summarize gene sets"
+get-paper lookup 37292480 --format bibtex
 get-paper watch --weekly
 ```
 
@@ -104,10 +139,13 @@ Every command supports `--json` for machine-readable Agent orchestration and sem
 <your-research-project>/
 ├── literature.yml                 # Declarative research intent & policy_profile
 ├── data/
-│   ├── papers.sqlite              # Normalized papers, authors, citations, extractions, runs
-│   └── cache/                     # Policy-aware SHA-256 API response cache (.gitignored)
+│   ├── papers.sqlite              # Normalized papers, authors, citations, fulltext metadata, extractions
+│   ├── cache/                     # Policy-aware SHA-256 API response cache (.gitignored)
+│   └── fulltext/                  # Extracted compliant full texts (.gitignored, never pushed to Git)
+├── pdfs/                          # Optional user-downloaded institutional PDFs (.gitignored)
 ├── outputs/
 │   ├── reading_queue.md           # Tiered priority reading list with rationale
+│   ├── entitlement_gaps.md        # Remaining paywalled DOIs & expected pdfs/<citekey>.pdf paths
 │   ├── review_matrix.csv          # Structured cross-paper comparison matrix (human-editable)
 │   ├── claims.json                # Section-grounded claims with confidence & review status
 │   ├── changes.md                 # Per-run diff summary (added, updated, missing abstracts)

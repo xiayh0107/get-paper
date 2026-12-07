@@ -37,5 +37,9 @@ Respect `literature.yml -> policy_profile` at all times:
 - If `public_display: false`, warn the user before publishing raw scraped metadata or tables to a
   public website.
 - If `allow_full_text_mining: oa_only`, only inspect full text when `entitlement.can_mine_text` is
-  `true` (Open Access with explicit `oa_url`). Never bypass paywalls or publisher access controls.
+  `true` (Open Access with explicit `oa_url`, Europe PMC OA XML, or user-supplied local PDFs).
+- If `allow_full_text_mining: entitlement_required`, institutional subscription APIs (e.g. Elsevier
+  ScienceDirect via `~/.config/get-paper/config.toml`) are permitted strictly for academic non-commercial
+  research; store retrieved text only in gitignored `data/fulltext/` and never redistribute raw full text.
+- Never bypass paywalls or publisher access controls.
 - If `attribution_required: true`, preserve DOI links and BibTeX attribution in all derived drafts.

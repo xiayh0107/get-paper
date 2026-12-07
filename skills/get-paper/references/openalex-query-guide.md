@@ -48,9 +48,14 @@ sources:
 
 Common OpenAlex `document_types` values: `article`, `review`, `preprint`, `book-chapter`, `dataset`.
 
-## 4. Polite Pool & Quota Hygiene
+## 4. Polite Pool, API Key & Quota Hygiene
 
-- Setting `OPENALEX_MAILTO` (or `sources.openalex.mailto`) places requests into OpenAlex's Polite Pool
-  (up to 10 req/s, 100k req/day). Keep `requests_per_second: 5.0` as a courteous default.
+- Recommended: store your email and optional OpenAlex API key in the private XDG user config
+  (`~/.config/get-paper/config.toml`, created with `chmod 600` via `get-paper config init`) so
+  credentials stay outside Git repositories and `~/.zshrc`.
+- Precedence: CLI `--mailto` > environment variables (`OPENALEX_MAILTO` / `OPENALEX_API_KEY`) >
+  project `literature.yml` (`mailto` only; never store API keys in `literature.yml`) >
+  `~/.config/get-paper/config.toml`.
+- Keep `requests_per_second: 5.0` as a courteous default (Polite Pool allows up to 10 req/s).
 - Repeated `search` calls hit the local policy-aware cache (`data/cache/`) for `sync.cache_ttl_seconds`
   unless `--no-cache` is passed.

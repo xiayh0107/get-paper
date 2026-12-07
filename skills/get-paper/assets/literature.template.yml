@@ -21,8 +21,15 @@ sources:
     document_types:
       - article
       - review
-    # mailto: "you@university.edu"  # Recommended for OpenAlex Polite Pool (or set OPENALEX_MAILTO)
+    # mailto: "you@university.edu"  # Or configure globally via `get-paper config init`
     requests_per_second: 5.0
+  pubmed:
+    enabled: false
+    query: '("large language model"[tiab] OR "LLM"[tiab]) AND "systematic review"[tiab]'
+    since: 2022
+    document_types:
+      - article
+      - review
 
 sync:
   schedule: weekly

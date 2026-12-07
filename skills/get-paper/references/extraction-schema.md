@@ -51,7 +51,7 @@ into validated payloads for `get-paper extract apply`.
 
 | Range | Meaning |
 | :--- | :--- |
-| `0.85 – 1.00` | Full text inspected directly (`source_basis: "oa_full_text"`) with explicit quantitative evidence. |
+| `0.85 – 1.00` | Full text inspected directly (`source_basis`: `"oa_full_text"`, `"institutional_full_text"`, or `"local_pdf"`) with explicit quantitative evidence. |
 | `0.65 – 0.84` | Clear, unambiguous abstract reporting (`source_basis: "abstract"`), minor details omitted. |
 | `0.40 – 0.64` | Partial or high-level abstract; several schema fields are `"not_reported_in_abstract"`. |
 | `0.00 – 0.39` | Metadata-only or noisy/truncated text; must be prioritized for human verification. |
