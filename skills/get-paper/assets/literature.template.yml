@@ -1,0 +1,69 @@
+project: "agentic-literature-review"
+
+question: >
+  Large language model agents are beginning to assist literature search,
+  reading, citation tracking, and review synthesis. What are the major
+  methods, evaluation benchmarks, and open limitations?
+
+policy_profile:
+  use_case: "academic_research"
+  public_display: false
+  retain_original_dataset: archival_only
+  allow_full_text_mining: oa_only
+  commercial_use: false
+  attribution_required: true
+
+sources:
+  openalex:
+    enabled: true
+    query: '("LLM agent" OR "large language model agent") AND "literature review"'
+    since: 2022
+    document_types:
+      - article
+      - review
+    # mailto: "you@university.edu"  # Recommended for OpenAlex Polite Pool (or set OPENALEX_MAILTO)
+    requests_per_second: 5.0
+
+sync:
+  schedule: weekly
+  max_new_records_per_run: 200
+  respect_api_quota: true
+  cache_ttl_seconds: 21600
+
+ranking:
+  signals:
+    - citation_count
+    - recency
+    - review_article
+    - semantic_relevance
+  must_read_count: 10
+  skim_count: 15
+
+extraction_schema:
+  - research_question
+  - method
+  - dataset
+  - sample_size
+  - baseline
+  - main_finding
+  - limitation
+  - relevance_to_project
+
+citation_graph:
+  seeds: []
+  direction:
+    - references
+    - cited_by
+  max_depth: 2
+  max_nodes: 500
+  stop_rules:
+    - out_of_scope_topic
+    - quota_low
+    - too_old
+
+outputs:
+  - outputs/reading_queue.md
+  - outputs/review_matrix.csv
+  - graphs/citation_graph.graphml
+  - bibtex/references.bib
+  - outputs/weekly_digest.md

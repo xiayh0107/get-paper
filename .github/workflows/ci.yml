@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: uv sync --all-groups
+
+      - name: Lint and format check with ruff
+        run: |
+          uv run ruff check src tests
+          uv run ruff format --check src tests
+
+      - name: Run pytest suite
+        run: uv run pytest
+
+      - name: Build wheel and verify bundled skill install
+        run: |
+          uv build
+          uv venv .smoke-venv
+          uv pip install --python .smoke-venv/bin/python dist/*.whl
+          .smoke-venv/bin/get-paper --version
+          .smoke-venv/bin/litp --version
+          .smoke-venv/bin/get-paper skill path --json
+          .smoke-venv/bin/get-paper skill install --dest /tmp/smoke-skill --json
+          test -f /tmp/smoke-skill/SKILL.md
