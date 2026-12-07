@@ -16,6 +16,7 @@ DOI_INLINE_RE = re.compile(
     r"(?:https?://(?:dx\.)?doi\.org/|doi:)\s*(10\.\d{4,9}/[^\s\])>,;\"']+)", re.IGNORECASE
 )
 OPENALEX_INLINE_RE = re.compile(r"\bopenalex:(W\d+)\b", re.IGNORECASE)
+PMID_INLINE_RE = re.compile(r"\bpmid[:\s]+(\d{7,9})\b", re.IGNORECASE)
 
 
 def build_audit_report(repo: Repository, config: LiteratureConfig) -> dict[str, Any]:
@@ -45,6 +46,15 @@ def build_audit_report(repo: Repository, config: LiteratureConfig) -> dict[str, 
     ]
 
     pending_dedup = repo.list_dedup_candidates(status="needs_review")
+    fulltexts = repo.list_fulltexts()
+    ft_by_status: dict[str, int] = {}
+    ft_by_source: dict[str, int] = {}
+    ft_by_access: dict[str, int] = {}
+    for ft in fulltexts:
+        ft_by_status[ft.status] = ft_by_status.get(ft.status, 0) + 1
+        if ft.status == "fetched":
+            ft_by_source[ft.source] = ft_by_source.get(ft.source, 0) + 1
+            ft_by_access[ft.access_type] = ft_by_access.get(ft.access_type, 0) + 1
     edges = repo.list_citation_edges()
     runs = repo.list_runs(limit=10)
     api_usage = repo.api_usage_summary()
@@ -61,6 +71,16 @@ def build_audit_report(repo: Repository, config: LiteratureConfig) -> dict[str, 
             "citation_edges": len(edges),
         },
         "reading_queue": tier_counts,
+        "full_text": {
+            "total_attempted": len(fulltexts),
+            "fetched": ft_by_status.get("fetched", 0),
+            "entitlement_denied": ft_by_status.get("entitlement_denied", 0),
+            "policy_restricted": ft_by_status.get("policy_restricted", 0),
+            "not_found": ft_by_status.get("not_found", 0),
+            "failed": ft_by_status.get("failed", 0),
+            "by_source": ft_by_source,
+            "by_access_type": ft_by_access,
+        },
         "extractions": {
             "total_extracted_papers": len(extractions),
             "human_reviewed": reviewed_count,
@@ -140,6 +160,14 @@ def verify_review_markdown(repo: Repository, markdown_path: Path) -> ReviewVerif
     for match in OPENALEX_INLINE_RE.finditer(text):
         wid = match.group(1)
         pair = ("openalex_id", wid)
+        if pair not in seen:
+            seen.add(pair)
+            extracted_refs.append(pair)
+
+    # 4. Explicit PMID: 12345678 / pmid:12345678 references
+    for match in PMID_INLINE_RE.finditer(text):
+        pmid = match.group(1)
+        pair = ("pmid", pmid)
         if pair not in seen:
             seen.add(pair)
             extracted_refs.append(pair)

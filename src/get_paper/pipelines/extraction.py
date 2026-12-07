@@ -34,7 +34,13 @@ def build_extraction_json_schema(schema_fields: list[str]) -> dict[str, Any]:
         },
         "source_basis": {
             "type": "string",
-            "enum": ["abstract", "oa_full_text", "metadata_only"],
+            "enum": [
+                "abstract",
+                "oa_full_text",
+                "institutional_full_text",
+                "local_pdf",
+                "metadata_only",
+            ],
             "description": "What text was actually inspected during extraction.",
         },
         "confidence": {
@@ -79,9 +85,12 @@ def prepare_extraction_batch(
     repo: Repository,
     config: LiteratureConfig,
     *,
+    project_dir: Path | None = None,
     tier: str = "must_read",
     batch_size: int = 10,
     include_extracted: bool = False,
+    include_full_text: bool = False,
+    max_full_text_chars: int = 24000,
     schema_name: str = "default",
 ) -> dict[str, Any]:
     """Prepare a bounded, policy-annotated batch of papers for host-Agent extraction."""
@@ -110,32 +119,66 @@ def prepare_extraction_batch(
     items: list[dict[str, Any]] = []
     for p in candidates:
         ent = evaluate_entitlement(p, config.policy_profile)
+        ft = repo.get_fulltext(p.id)
+        ft_available = bool(
+            ft is not None
+            and ft.status == "fetched"
+            and ft.local_path
+            and (project_dir is None or (project_dir / ft.local_path).is_file())
+        )
+        if ft_available and ft is not None:
+            ent = ent.model_copy(
+                update={
+                    "can_read_full_text": True,
+                    "can_mine_text": True,
+                    "reason": ft.entitlement_note or ent.reason,
+                }
+            )
+
         warnings: list[str] = []
         if not p.abstract and not ent.can_mine_text:
             warnings.append(
                 "ABSTRACT_UNAVAILABLE: OpenAlex returned no abstract and paper is non-OA; "
                 "do NOT fabricate methods/findings from title alone."
             )
-        elif not p.abstract:
+        elif not p.abstract and not ft_available:
             warnings.append("ABSTRACT_MISSING_IN_OPENALEX: Use oa_url only if inspected directly.")
 
-        items.append(
-            {
-                "paper_id": p.id,
-                "citekey": p.citekey,
-                "doi": p.get_identifier("doi"),
-                "title": p.title,
-                "publication_year": p.publication_year,
-                "source_title": p.source_title,
-                "document_type": p.document_type,
-                "citation_count": p.citation_count,
-                "authors": [a.display_name for a in p.authors[:8]],
-                "abstract": p.abstract,
-                "abstract_source": p.abstract_source,
-                "entitlement": ent.model_dump(mode="json"),
-                "warnings": warnings,
-            }
-        )
+        item_dict: dict[str, Any] = {
+            "paper_id": p.id,
+            "citekey": p.citekey,
+            "doi": p.get_identifier("doi"),
+            "title": p.title,
+            "publication_year": p.publication_year,
+            "source_title": p.source_title,
+            "document_type": p.document_type,
+            "citation_count": p.citation_count,
+            "authors": [a.display_name for a in p.authors[:8]],
+            "abstract": p.abstract,
+            "abstract_source": p.abstract_source,
+            "entitlement": ent.model_dump(mode="json"),
+            "full_text_status": (
+                {
+                    "status": ft.status,
+                    "source": ft.source,
+                    "access_type": ft.access_type,
+                    "char_count": ft.char_count,
+                    "local_path": ft.local_path,
+                    "entitlement_note": ft.entitlement_note,
+                }
+                if ft is not None
+                else None
+            ),
+            "warnings": warnings,
+        }
+
+        if include_full_text and ft_available and ft is not None and ft.local_path and project_dir:
+            raw_ft = (project_dir / ft.local_path).read_text(encoding="utf-8")
+            truncated = len(raw_ft) > max_full_text_chars
+            item_dict["full_text"] = raw_ft[:max_full_text_chars]
+            item_dict["full_text_truncated"] = truncated
+
+        items.append(item_dict)
 
     return {
         "project": config.project,
@@ -278,7 +321,11 @@ def apply_extractions(
             warnings.append(
                 f"Low confidence ({conf:.2f}) on {paper.citekey or paper.id}; flagged for human review."
             )
-        if not paper.abstract and content.get("source_basis") != "oa_full_text":
+        if not paper.abstract and content.get("source_basis") not in {
+            "oa_full_text",
+            "institutional_full_text",
+            "local_pdf",
+        }:
             warnings.append(
                 f"{paper.citekey or paper.id} has no abstract in SQLite; ensure extraction reflects metadata only."
             )
