@@ -56,7 +56,9 @@ def graph_command(
 
     with (
         Repository.for_project(resolved_dir) as repo,
-        make_openalex_connector(resolved_dir, config, no_cache=no_cache) as connector,
+        make_openalex_connector(
+            resolved_dir, config, no_cache=no_cache, as_json=json_output
+        ) as connector,
     ):
         outcome = build_citation_graph(
             project_dir=resolved_dir,

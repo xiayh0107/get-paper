@@ -15,29 +15,36 @@ from get_paper.cli.common import (
     emit_json,
     fail_cli,
     make_openalex_connector,
+    make_pubmed_connector,
 )
 from get_paper.config import CONFIG_FILENAME, load_config
 from get_paper.scheduler.rate_limiter import QuotaExceededError
 
 
 def search_command(
-    query: str = typer.Argument(..., help="Search query string to test against OpenAlex."),
-    source: str = typer.Option("openalex", "--source", "-s", help="Data source (v0.1: openalex)."),
+    query: str = typer.Argument(
+        ..., help="Search query string (OpenAlex Boolean or PubMed MeSH/PICO syntax)."
+    ),
+    source: str = typer.Option(
+        "openalex", "--source", "-s", help="Data source: openalex | pubmed."
+    ),
     since: int | None = typer.Option(None, "--since", help="Start publication year (inclusive)."),
     until: int | None = typer.Option(None, "--until", help="End publication year (inclusive)."),
     doc_type: list[str] | None = typer.Option(
         None,
         "--type",
-        help="Filter by document type (repeatable, e.g. --type article --type review).",
+        help="Filter by document type (repeatable, e.g. --type article --type review --type rct).",
     ),
     limit: int = typer.Option(
         10, "--limit", "-n", min=1, max=200, help="Sample results to display."
     ),
-    mailto: str | None = typer.Option(None, "--mailto", help="Email for OpenAlex Polite Pool."),
+    mailto: str | None = typer.Option(
+        None, "--mailto", help="Email for OpenAlex Polite Pool / NCBI PubMed E-utilities."
+    ),
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
-        help="Estimate total remote hits with a minimal 1-item probe.",
+        help="Estimate total remote hits without fetching full details.",
     ),
     no_cache: bool = typer.Option(False, "--no-cache", help="Bypass local API response cache."),
     project_dir: Path = typer.Option(
@@ -48,10 +55,11 @@ def search_command(
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
 ) -> None:
-    """Run an exploratory search to calibrate query recall/precision before syncing."""
-    if source.lower() != "openalex":
+    """Run an exploratory search against OpenAlex or PubMed to calibrate recall/precision."""
+    src_norm = source.lower().strip()
+    if src_norm not in ("openalex", "pubmed"):
         fail_cli(
-            f"Unsupported source '{source}'. Available source in v0.1: openalex.",
+            f"Unsupported source '{source}'. Available sources: openalex, pubmed.",
             as_json=json_output,
             code=EXIT_VALIDATION,
         )
@@ -61,17 +69,41 @@ def search_command(
 
     per_page = 1 if dry_run else min(limit, 200)
     try:
-        with make_openalex_connector(
-            resolved_dir if cfg else None, cfg, mailto=mailto, no_cache=no_cache
-        ) as connector:
-            batch = connector.search(
-                query,
-                since=since,
-                until=until,
-                document_types=doc_type,
-                per_page=per_page,
-            )
-            papers = [] if dry_run else [connector.normalize(r) for r in batch.records[:limit]]
+        if src_norm == "openalex":
+            with make_openalex_connector(
+                resolved_dir if cfg else None,
+                cfg,
+                mailto=mailto,
+                no_cache=no_cache,
+                as_json=json_output,
+            ) as connector:
+                batch = connector.search(
+                    query,
+                    since=since,
+                    until=until,
+                    document_types=doc_type,
+                    per_page=per_page,
+                )
+                papers = [] if dry_run else [connector.normalize(r) for r in batch.records[:limit]]
+        else:
+            with make_pubmed_connector(
+                resolved_dir if cfg else None,
+                cfg,
+                email=mailto,
+                no_cache=no_cache,
+                as_json=json_output,
+            ) as pm_conn:
+                batch = pm_conn.search(
+                    query,
+                    since=since,
+                    until=until,
+                    document_types=doc_type,
+                    per_page=per_page,
+                    fetch_details=not dry_run,
+                )
+                papers = [] if dry_run else [pm_conn.normalize(r) for r in batch.records[:limit]]
+    except typer.Exit:
+        raise
     except QuotaExceededError as exc:
         fail_cli(str(exc), as_json=json_output, code=EXIT_QUOTA)
     except Exception as exc:
@@ -79,7 +111,7 @@ def search_command(
 
     payload = {
         "ok": True,
-        "source": "openalex",
+        "source": src_norm,
         "query": query,
         "since": since,
         "until": until,
@@ -92,6 +124,8 @@ def search_command(
             {
                 "id": p.id,
                 "doi": p.get_identifier("doi"),
+                "pmid": p.get_identifier("pmid"),
+                "pmcid": p.get_identifier("pmcid"),
                 "openalex_id": p.get_identifier("openalex_id"),
                 "title": p.title,
                 "publication_year": p.publication_year,
@@ -110,8 +144,9 @@ def search_command(
         emit_json(payload)
         return
 
+    src_label = "PubMed" if src_norm == "pubmed" else "OpenAlex"
     console.print(
-        f"[bold]OpenAlex Query:[/bold] `{query}` — "
+        f"[bold]{src_label} Query:[/bold] `{query}` — "
         f"[bold cyan]{batch.total_count if batch.total_count is not None else '?'}[/bold cyan] total hits"
         + (" [dim](cache hit)[/dim]" if batch.cache_hits else "")
     )
@@ -124,10 +159,16 @@ def search_command(
     table.add_column("OA", width=4)
     table.add_column("Abs", width=4)
     table.add_column("Title")
-    table.add_column("DOI / OpenAlex")
+    table.add_column("PMID / DOI / ID")
 
     for p in papers:
-        ref = p.get_identifier("doi") or p.get_identifier("openalex_id") or p.id
+        pmid = p.get_identifier("pmid")
+        doi = p.get_identifier("doi")
+        ref = (
+            f"PMID:{pmid}"
+            if (src_norm == "pubmed" and pmid)
+            else (doi or (f"PMID:{pmid}" if pmid else p.get_identifier("openalex_id") or p.id))
+        )
         table.add_row(
             str(p.publication_year or "-"),
             str(p.citation_count if p.citation_count is not None else "-"),

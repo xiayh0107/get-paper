@@ -49,6 +49,18 @@ def extract_prepare(
     include_extracted: bool = typer.Option(
         False, "--include-extracted", help="Include papers that already have an extraction."
     ),
+    include_full_text: bool = typer.Option(
+        False,
+        "--include-full-text",
+        help="Embed fetched compliant full-text excerpts from data/fulltext/ into the batch JSON.",
+    ),
+    max_full_text_chars: int = typer.Option(
+        24000,
+        "--max-full-text-chars",
+        min=1000,
+        max=200000,
+        help="Max characters per paper when --include-full-text is enabled.",
+    ),
     schema_name: str = typer.Option(
         "default", "--schema-name", help="Extraction schema namespace."
     ),
@@ -69,9 +81,12 @@ def extract_prepare(
         packet = prepare_extraction_batch(
             repo,
             config,
+            project_dir=resolved_dir,
             tier=tier,
             batch_size=batch_size,
             include_extracted=include_extracted,
+            include_full_text=include_full_text,
+            max_full_text_chars=max_full_text_chars,
             schema_name=schema_name,
         )
 

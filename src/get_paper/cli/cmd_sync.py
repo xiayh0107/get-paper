@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 
 import typer
@@ -14,6 +15,7 @@ from get_paper.cli.common import (
     fail_cli,
     load_project_config,
     make_openalex_connector,
+    make_pubmed_connector,
 )
 from get_paper.db.repository import Repository
 from get_paper.pipelines.sync import run_sync
@@ -40,15 +42,24 @@ def sync_command(
     resolved_dir = project_dir.resolve()
     config = load_project_config(resolved_dir, as_json=json_output)
 
+    pm_ctx = (
+        make_pubmed_connector(resolved_dir, config, no_cache=no_cache, as_json=json_output)
+        if config.sources.pubmed.enabled
+        else nullcontext(None)
+    )
     with (
         Repository.for_project(resolved_dir) as repo,
-        make_openalex_connector(resolved_dir, config, no_cache=no_cache) as connector,
+        make_openalex_connector(
+            resolved_dir, config, no_cache=no_cache, as_json=json_output
+        ) as connector,
+        pm_ctx as pm_connector,
     ):
         outcome = run_sync(
             project_dir=resolved_dir,
             config=config,
             repo=repo,
             connector=connector,
+            pubmed_connector=pm_connector,
             dry_run=dry_run,
             max_records_override=max_records,
         )
@@ -119,7 +130,9 @@ def watch_command(
 
     with (
         Repository.for_project(resolved_dir) as repo,
-        make_openalex_connector(resolved_dir, config, no_cache=no_cache) as connector,
+        make_openalex_connector(
+            resolved_dir, config, no_cache=no_cache, as_json=json_output
+        ) as connector,
     ):
         watch_out = run_watch(
             project_dir=resolved_dir,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import typer
@@ -13,9 +14,16 @@ from get_paper.cli.common import (
     emit_json,
     fail_cli,
     load_project_config,
+    make_pubmed_connector,
 )
+from get_paper.config import CONFIG_FILENAME, load_config
 from get_paper.db.repository import Repository
 from get_paper.pipelines.audit import build_audit_report, verify_review_markdown
+from get_paper.pipelines.verify import (
+    audit_bibliography_refs,
+    parse_reference_input,
+    verify_claim,
+)
 
 review_app = typer.Typer(
     help="Citation-grounded review verification tools (anti-hallucination checks).",
@@ -49,12 +57,17 @@ def audit_command(
         return
 
     corpus = report["corpus"]
+    ft = report["full_text"]
     ext = report["extractions"]
     dedup = report["deduplication"]
     console.print(f"[bold]Audit Report — {report['project']}[/bold] (`{report['config_hash']}`)")
     console.print(
         f"  Corpus:      {corpus['total_papers']} papers | {corpus['open_access_papers']} OA | "
         f"{corpus['missing_abstract_papers']} missing abstract | {corpus['citation_edges']} citation edges"
+    )
+    console.print(
+        f"  Full text:   {ft['fetched']} fetched | {ft['entitlement_denied']} entitlement-denied | "
+        f"{ft['policy_restricted']} policy-restricted"
     )
     console.print(
         f"  Extractions: {ext['total_extracted_papers']} extracted | "
@@ -148,6 +161,187 @@ def review_verify(
             console.print(f"  [red]Unresolved citation:[/red] {bad}")
 
     if not outcome.passed:
+        raise typer.Exit(code=EXIT_VALIDATION)
+
+
+@review_app.command("refs")
+def review_refs(
+    input_file: Path | None = typer.Argument(
+        None,
+        help="Bibliography file to audit (.bib, .json, or plain text containing PMIDs).",
+    ),
+    pmids: list[str] | None = typer.Option(
+        None,
+        "--pmids",
+        help="Inline PMID(s) to audit directly against NCBI PubMed (repeatable or comma-separated).",
+    ),
+    output: Path | None = typer.Option(
+        None, "--output", "-o", help="Optional path to write the JSON audit report."
+    ),
+    no_cache: bool = typer.Option(False, "--no-cache", help="Bypass local PubMed cache."),
+    project_dir: Path | None = typer.Option(
+        None,
+        "--project-dir",
+        "-C",
+        help="Optional project directory for cache/config lookup.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
+) -> None:
+    """Audit a bibliography (.bib/.json) or PMID list against NCBI PubMed to catch fabricated or mismatched refs."""
+    entries: list[dict[str, str]] = []
+    if pmids:
+        for raw in pmids:
+            for tok in raw.replace(",", " ").split():
+                t = tok.strip()
+                if t:
+                    entries.append({"citekey": t, "pmid": t})
+    elif input_file is not None:
+        try:
+            entries = parse_reference_input(input_file.resolve())
+        except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+            fail_cli(str(exc), as_json=json_output, code=EXIT_VALIDATION)
+    else:
+        fail_cli(
+            "Provide either an input bibliography file or `--pmids <pmid>`.",
+            as_json=json_output,
+            code=EXIT_VALIDATION,
+        )
+
+    resolved_dir = project_dir.resolve() if project_dir is not None else None
+    cfg = (
+        load_config(resolved_dir)
+        if (resolved_dir is not None and (resolved_dir / CONFIG_FILENAME).exists())
+        else None
+    )
+
+    with make_pubmed_connector(
+        resolved_dir if cfg else None,
+        cfg,
+        no_cache=no_cache,
+        as_json=json_output,
+    ) as pm_conn:
+        report = audit_bibliography_refs(entries, pm_conn, force_refresh=no_cache)
+
+    summary = report["summary"]
+    payload = {"ok": bool(summary["submission_safe"]), **report}
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+
+    if json_output:
+        emit_json(payload)
+    else:
+        badge = (
+            "[bold green]SUBMISSION SAFE[/bold green]"
+            if summary["submission_safe"]
+            else "[bold red]ISSUES FOUND[/bold red]"
+        )
+        console.print(f"PubMed Reference Audit {badge}")
+        console.print(
+            f"  Total: {summary['n_total']} | Verified: {summary['n_verified']} | "
+            f"Mismatch: {summary['n_mismatch']} | Fabricated: {summary['n_fabricated']} | "
+            f"No PMID: {summary['n_no_pmid']} | Errors: {summary['n_error']}"
+        )
+        for rec in report["records"]:
+            st = rec["status"]
+            if st != "VERIFIED":
+                detail = ", ".join(rec.get("mismatches", [])) or rec.get("reason", "")
+                console.print(
+                    f"  [yellow]{st}[/yellow] `{rec.get('citekey') or rec.get('pmid_input')}`: {detail}"
+                )
+
+    if not summary["submission_safe"]:
+        raise typer.Exit(code=EXIT_VALIDATION)
+
+
+@review_app.command("claim")
+def review_claim(
+    ref: str | None = typer.Option(
+        None,
+        "--ref",
+        "--pmid",
+        "-r",
+        help="Paper reference to check against (PMID, citekey, DOI, or paper_id).",
+    ),
+    claim: str = typer.Option(
+        ...,
+        "--claim",
+        "-c",
+        help="Specific factual or numerical claim attributed to the cited paper.",
+    ),
+    project_dir: Path | None = typer.Option(
+        None,
+        "--project-dir",
+        "-C",
+        help="Optional project directory containing data/papers.sqlite & data/fulltext/.",
+    ),
+    output: Path | None = typer.Option(
+        None, "--output", "-o", help="Optional path to write the JSON verdict."
+    ),
+    no_cache: bool = typer.Option(False, "--no-cache", help="Bypass local PubMed cache."),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
+) -> None:
+    """Verify whether a factual/numerical claim is supported by a paper's abstract or fetched full text."""
+    if not ref or not ref.strip():
+        fail_cli("Provide `--ref <pmid-or-citekey>` (or `--pmid <pmid>`).", as_json=json_output)
+
+    resolved_dir = project_dir.resolve() if project_dir is not None else Path.cwd().resolve()
+    has_proj = (resolved_dir / CONFIG_FILENAME).exists() and (
+        resolved_dir / "data" / "papers.sqlite"
+    ).exists()
+    cfg = load_config(resolved_dir) if has_proj else None
+
+    with make_pubmed_connector(
+        resolved_dir if has_proj else None,
+        cfg,
+        no_cache=no_cache,
+        as_json=json_output,
+    ) as pm_conn:
+        if has_proj:
+            with Repository.for_project(resolved_dir) as repo:
+                verdict_data = verify_claim(
+                    ref.strip(),
+                    claim,
+                    repo=repo,
+                    project_dir=resolved_dir,
+                    pubmed_connector=pm_conn,
+                    force_refresh=no_cache,
+                )
+        else:
+            verdict_data = verify_claim(
+                ref.strip(),
+                claim,
+                pubmed_connector=pm_conn,
+                force_refresh=no_cache,
+            )
+
+    verdict = verdict_data.get("verdict", "NOT_SUPPORTED")
+    payload = {"ok": verdict == "SUPPORTED", **verdict_data}
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+
+    if json_output:
+        emit_json(payload)
+    else:
+        color = {"SUPPORTED": "bold green", "WEAK_SUPPORT": "bold yellow"}.get(verdict, "bold red")
+        console.print(
+            f"Claim Verification [{color}]{verdict}[/{color}] (`{verdict_data.get('ref')}`, "
+            f"checked={verdict_data.get('checked_against', 'abstract')})"
+        )
+        console.print(f"  Reason: {verdict_data.get('reason', '')}")
+        if verdict_data.get("numbers_missing"):
+            console.print(
+                f"  [red]Numbers missing from text:[/red] {', '.join(verdict_data['numbers_missing'])}"
+            )
+        if verdict_data.get("abstract_excerpt"):
+            console.print(f"  [dim]Excerpt: {verdict_data['abstract_excerpt'][:300]}...[/dim]")
+
+    if verdict != "SUPPORTED":
         raise typer.Exit(code=EXIT_VALIDATION)
 
 

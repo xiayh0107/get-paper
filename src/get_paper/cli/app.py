@@ -6,9 +6,13 @@ import typer
 
 from get_paper import __version__
 from get_paper.cli.cmd_audit import audit_command, dedup_app, review_app
+from get_paper.cli.cmd_config import config_app
 from get_paper.cli.cmd_extract import extract_app
+from get_paper.cli.cmd_fetch import fetch_command
+from get_paper.cli.cmd_gaps import gaps_app
 from get_paper.cli.cmd_graph import graph_command
 from get_paper.cli.cmd_init import init_command
+from get_paper.cli.cmd_lookup import lookup_command
 from get_paper.cli.cmd_queue import queue_command
 from get_paper.cli.cmd_search import search_command
 from get_paper.cli.cmd_skill import skill_app
@@ -47,8 +51,10 @@ def root_callback(
 
 app.command("init")(init_command)
 app.command("search")(search_command)
+app.command("lookup")(lookup_command)
 app.command("sync")(sync_command)
 app.command("queue")(queue_command)
+app.command("fetch")(fetch_command)
 app.command("graph")(graph_command)
 app.command("watch")(watch_command)
 app.command("audit")(audit_command)
@@ -56,6 +62,8 @@ app.command("audit")(audit_command)
 app.add_typer(extract_app, name="extract")
 app.add_typer(review_app, name="review")
 app.add_typer(dedup_app, name="dedup")
+app.add_typer(gaps_app, name="gaps")
+app.add_typer(config_app, name="config")
 app.add_typer(skill_app, name="skill")
 
 

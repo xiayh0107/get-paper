@@ -12,8 +12,10 @@ from get_paper.db.repository import Repository
 
 WORKSPACE_SUBDIRS = ("data/cache", "outputs", "bibtex", "graphs", "runs")
 GITIGNORE_LINES = [
-    "# get-paper runtime caches (keep data/papers.sqlite and outputs/ versioned as needed)",
+    "# get-paper runtime caches & copyrighted full texts (keep data/papers.sqlite and outputs/ versioned as needed)",
     "data/cache/",
+    "data/fulltext/",
+    "pdfs/",
     "*.sqlite-wal",
     "*.sqlite-shm",
 ]
