@@ -8,6 +8,7 @@ from typing import Any
 
 from get_paper.config import LiteratureConfig
 from get_paper.connectors.openalex import OpenAlexConnector
+from get_paper.connectors.pubmed import PubMedConnector
 from get_paper.db.repository import Repository
 from get_paper.exporters.bibtex import export_bibtex
 from get_paper.exporters.markdown import export_changes_md
@@ -39,87 +40,162 @@ def run_sync(
     repo: Repository,
     connector: OpenAlexConnector,
     *,
+    pubmed_connector: PubMedConnector | None = None,
     dry_run: bool = False,
     max_records_override: int | None = None,
     run_type: str = "sync",
 ) -> SyncOutcome:
-    """Execute paginated OpenAlex fetch, 5-tier dedup, SQLite persistence, and asset exports."""
+    """Execute paginated OpenAlex + optional PubMed sync, 5-tier cross-source dedup, and exports."""
     oa_cfg = config.sources.openalex
+    pm_cfg = config.sources.pubmed
     max_records = (
         max_records_override
         if max_records_override is not None
         else config.sync.max_new_records_per_run
     )
 
+    active_sources: list[str] = []
+    if oa_cfg.enabled:
+        active_sources.append("openalex")
+    if pm_cfg.enabled:
+        active_sources.append("pubmed")
+
+    run_source = "+".join(active_sources) if active_sources else "none"
+    run_query = oa_cfg.query if oa_cfg.enabled else pm_cfg.query
+    if oa_cfg.enabled and pm_cfg.enabled and pm_cfg.query.strip():
+        run_query = f"openalex={oa_cfg.query} | pubmed={pm_cfg.query}"
+
     run = repo.start_run(
         project_id=config.project,
         run_type=run_type,
-        source="openalex",
-        query=oa_cfg.query,
+        source=run_source,
+        query=run_query,
         config_hash=config.config_hash(),
     )
     connector.run_id = run.id
     connector.usage_callback = repo.record_api_usage
+    if pubmed_connector is not None:
+        pubmed_connector.run_id = run.id
+        pubmed_connector.usage_callback = repo.record_api_usage
 
     outcome = SyncOutcome(run=run)
 
     # Warn cleanly if unsupported commercial sources are enabled in literature.yml
     for extra_src in config.sources.extra_enabled_sources():
         run.warnings.append(
-            f"Source '{extra_src}' is enabled in literature.yml but not yet implemented in v0.1; skipped."
+            f"Source '{extra_src}' is enabled in literature.yml but not yet implemented for sync; skipped."
         )
 
-    if not oa_cfg.enabled:
-        run.warnings.append("sources.openalex.enabled is false; nothing to synchronize.")
+    if not active_sources:
+        run.warnings.append("No sources enabled in literature.yml; nothing to synchronize.")
         run.status = "succeeded"
         outcome.run_artifact_path = repo.finish_run(run, None if dry_run else project_dir)
         return outcome
 
-    if not oa_cfg.query.strip():
+    if oa_cfg.enabled and not oa_cfg.query.strip():
         run.errors.append("sources.openalex.query is empty; cannot sync.")
         run.status = "failed"
         outcome.run_artifact_path = repo.finish_run(run, None if dry_run else project_dir)
         return outcome
 
+    pm_query = (pm_cfg.query or oa_cfg.query).strip()
+    if pm_cfg.enabled and not pm_query:
+        run.errors.append("sources.pubmed.query is empty; cannot sync PubMed.")
+        run.status = "failed"
+        outcome.run_artifact_path = repo.finish_run(run, None if dry_run else project_dir)
+        return outcome
+
     dedup = Deduplicator(repo)
-    cursor: str | None = "*"
     total_requests = 0
     total_cache_hits = 0
-    fetched_raw: list[dict[str, Any]] = []
+    normalized_papers: list[PaperRecord] = []
 
     try:
-        while cursor and len(fetched_raw) < max_records:
-            remaining = max_records - len(fetched_raw)
-            per_page = min(200, remaining)
-            batch = connector.search(
-                oa_cfg.query,
-                since=oa_cfg.since,
-                until=oa_cfg.until,
-                document_types=oa_cfg.document_types,
-                extra_filters=oa_cfg.filters,
-                cursor=cursor,
-                per_page=per_page,
-            )
-            total_requests += batch.requests_made
-            total_cache_hits += batch.cache_hits
-            if outcome.total_remote_hits is None:
-                outcome.total_remote_hits = batch.total_count
-            if not batch.records:
-                break
-            fetched_raw.extend(batch.records[:remaining])
-            cursor = batch.next_cursor
+        # 1. OpenAlex sync
+        if oa_cfg.enabled:
+            cursor: str | None = "*"
+            oa_fetched = 0
+            oa_remote_hits: int | None = None
+            while cursor and oa_fetched < max_records:
+                remaining = max_records - oa_fetched
+                per_page = min(200, remaining)
+                batch = connector.search(
+                    oa_cfg.query,
+                    since=oa_cfg.since,
+                    until=oa_cfg.until,
+                    document_types=oa_cfg.document_types,
+                    extra_filters=oa_cfg.filters,
+                    cursor=cursor,
+                    per_page=per_page,
+                )
+                total_requests += batch.requests_made
+                total_cache_hits += batch.cache_hits
+                if oa_remote_hits is None:
+                    oa_remote_hits = batch.total_count
+                if not batch.records:
+                    break
+                slice_recs = batch.records[:remaining]
+                oa_fetched += len(slice_recs)
+                if not dry_run:
+                    normalized_papers.extend(connector.normalize(r) for r in slice_recs)
+                cursor = batch.next_cursor
 
-        if outcome.total_remote_hits is not None and outcome.total_remote_hits > max_records:
-            run.warnings.append(
-                f"Remote query matched {outcome.total_remote_hits} works; truncated at "
-                f"max_new_records_per_run={max_records}. Narrow your query or increase limit."
-            )
+            if oa_remote_hits is not None:
+                outcome.total_remote_hits = (outcome.total_remote_hits or 0) + oa_remote_hits
+                if oa_remote_hits > max_records:
+                    run.warnings.append(
+                        f"OpenAlex remote query matched {oa_remote_hits} works; truncated at "
+                        f"max_new_records_per_run={max_records}. Narrow your query or increase limit."
+                    )
+            outcome.fetched_count += oa_fetched
 
-        outcome.fetched_count = len(fetched_raw)
+        # 2. PubMed E-utilities sync (cross-source merged via 5-tier dedup!)
+        if pm_cfg.enabled:
+            if pubmed_connector is None:
+                run.warnings.append(
+                    "sources.pubmed.enabled is true but no PubMedConnector was provided; skipped."
+                )
+            else:
+                pm_cursor: str | None = "*"
+                pm_fetched = 0
+                pm_remote_hits: int | None = None
+                while pm_cursor and pm_fetched < max_records:
+                    remaining = max_records - pm_fetched
+                    per_page = min(100, remaining)
+                    batch = pubmed_connector.search(
+                        pm_query,
+                        since=pm_cfg.since if pm_cfg.since is not None else oa_cfg.since,
+                        until=pm_cfg.until if pm_cfg.until is not None else oa_cfg.until,
+                        document_types=pm_cfg.document_types or None,
+                        cursor=pm_cursor,
+                        per_page=per_page,
+                        fetch_details=not dry_run,
+                    )
+                    total_requests += batch.requests_made
+                    total_cache_hits += batch.cache_hits
+                    if pm_remote_hits is None:
+                        pm_remote_hits = batch.total_count
+                    if dry_run:
+                        pm_fetched = min(pm_remote_hits or 0, max_records)
+                        break
+                    if not batch.records:
+                        break
+                    slice_recs = batch.records[:remaining]
+                    pm_fetched += len(slice_recs)
+                    normalized_papers.extend(pubmed_connector.normalize(r) for r in slice_recs)
+                    pm_cursor = batch.next_cursor
+
+                if pm_remote_hits is not None:
+                    outcome.total_remote_hits = (outcome.total_remote_hits or 0) + pm_remote_hits
+                    if pm_remote_hits > max_records:
+                        run.warnings.append(
+                            f"PubMed remote query matched {pm_remote_hits} works; truncated at "
+                            f"max_new_records_per_run={max_records}."
+                        )
+                outcome.fetched_count += pm_fetched
 
         if not dry_run:
-            for raw_work in fetched_raw:
-                paper = connector.normalize(raw_work)
+            for paper in normalized_papers:
                 if not paper.abstract:
                     outcome.missing_abstract_count += 1
                 res = dedup.ingest(paper)
@@ -140,7 +216,7 @@ def run_sync(
         if outcome.missing_abstract_count > 0:
             run.warnings.append(
                 f"{outcome.missing_abstract_count}/{outcome.fetched_count} fetched works lack "
-                "OpenAlex abstract_inverted_index; abstract-level extraction will flag them."
+                "abstracts; abstract-level extraction will flag them."
             )
         if outcome.flagged_dedup_count > 0:
             run.warnings.append(

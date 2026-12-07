@@ -5,19 +5,39 @@ from get_paper.connectors.base import (
     SourceConnector,
     evaluate_entitlement,
 )
+from get_paper.connectors.elsevier import (
+    ELSEVIER_BASE_URL,
+    ElsevierConnector,
+    FullTextFetchResult,
+)
+from get_paper.connectors.fulltext import EuropePMCConnector
 from get_paper.connectors.openalex import (
     OpenAlexConnector,
     normalize_doi,
     reconstruct_abstract,
     strip_openalex_prefix,
 )
+from get_paper.connectors.pubmed import PUBMED_BASE_URL, PubMedConnector, normalize_pmid
+from get_paper.connectors.springer import SPRINGER_BASE_URL, SpringerNatureConnector
+from get_paper.connectors.wiley import WILEY_TDM_BASE_URL, WileyTDMConnector
 
 __all__ = [
+    "ELSEVIER_BASE_URL",
+    "ElsevierConnector",
+    "EuropePMCConnector",
+    "FullTextFetchResult",
     "OpenAlexConnector",
+    "PUBMED_BASE_URL",
+    "PubMedConnector",
     "RawRecordBatch",
+    "SPRINGER_BASE_URL",
     "SourceConnector",
+    "SpringerNatureConnector",
+    "WILEY_TDM_BASE_URL",
+    "WileyTDMConnector",
     "evaluate_entitlement",
     "normalize_doi",
+    "normalize_pmid",
     "reconstruct_abstract",
     "strip_openalex_prefix",
 ]
