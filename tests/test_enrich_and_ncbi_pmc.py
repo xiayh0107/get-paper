@@ -324,20 +324,60 @@ def test_local_pdf_index_does_not_false_match_different_doi_paper_in_body(
 def test_compute_browser_dispatch_honors_configured_edge() -> None:
     """When user explicitly configured Microsoft Edge, agent mode must NEVER swap to cookie-less webview."""
     from get_paper.cli.cmd_gaps import compute_browser_dispatch
+    from get_paper.connectors.browser_fetch import candidate_pdf_urls_for_paper
+
+    d_native = compute_browser_dispatch(
+        mode="agent",
+        resolved_app="Microsoft Edge",
+        opencli_available=True,
+        native_save_supported=True,
+    )
+    assert d_native["strategy"] == "native_browser_fetch"
+    assert d_native["fallback"] == "system_browser_open"
+    assert d_native["use_host_webview"] is False
 
     d_with_opencli = compute_browser_dispatch(
-        mode="agent", resolved_app="Microsoft Edge", opencli_available=True
+        mode="agent",
+        resolved_app="Microsoft Edge",
+        opencli_available=True,
+        native_save_supported=False,
     )
     assert d_with_opencli["strategy"] == "opencli_in_configured_browser"
     assert d_with_opencli["fallback"] == "system_browser_open"
     assert d_with_opencli["use_host_webview"] is False
 
     d_no_opencli = compute_browser_dispatch(
-        mode="agent", resolved_app="Microsoft Edge", opencli_available=False
+        mode="agent",
+        resolved_app="Microsoft Edge",
+        opencli_available=False,
+        native_save_supported=False,
     )
     assert d_no_opencli["strategy"] == "system_browser_open"
     assert d_no_opencli["use_host_webview"] is False
 
-    d_unset = compute_browser_dispatch(mode="agent", resolved_app=None, opencli_available=False)
+    d_unset = compute_browser_dispatch(
+        mode="agent",
+        resolved_app=None,
+        opencli_available=False,
+        native_save_supported=False,
+    )
     assert d_unset["strategy"] == "host_browser_agent"
     assert d_unset["use_host_webview"] is True
+
+    # Verify deterministic publisher PDF URL resolution
+    nature_p = PaperRecord(
+        id="doi:10.1038/nprot.2008.211",
+        title="DAVID protocol",
+        identifiers=[Identifier(id_type="doi", id_value="10.1038/nprot.2008.211", source="oa")],
+    )
+    assert candidate_pdf_urls_for_paper(nature_p) == [
+        "https://www.nature.com/articles/nprot.2008.211.pdf"
+    ]
+    biorxiv_p = PaperRecord(
+        id="doi:10.64898/2026.09.06.749570",
+        title="iGEA",
+        identifiers=[Identifier(id_type="doi", id_value="10.64898/2026.09.06.749570", source="oa")],
+    )
+    assert candidate_pdf_urls_for_paper(biorxiv_p) == [
+        "https://www.biorxiv.org/content/10.64898/2026.09.06.749570v1.full.pdf"
+    ]

@@ -106,30 +106,32 @@ scholarly sites directly or hand-edit `data/papers.sqlite`.
    - **Preprint Dedup Check First**: Before opening bioRxiv/arXiv preprints from `gaps list`, check
      `get-paper dedup list --project-dir <dir> --json` — the published journal version may already
      be fetched via `ncbi_pmc` or publisher TDM.
-   - **Honor the User's Configured Browser (`browser.resolved_app`, e.g., `Microsoft Edge`)**:
+   - **Honor the User's Configured Browser (`browser.resolved_app`, e.g., `Microsoft Edge`) — Zero-Click First**:
      Follow [references/browser-entitlement-guide.md](./references/browser-entitlement-guide.md)
      strictly:
      - **NEVER silently substitute an isolated cookie-less host webview when `browser.app` is set
        to a desktop browser like `Microsoft Edge` or `Google Chrome`** — isolated webviews lack
        institutional CARSI/Shibboleth/EZProxy cookies and trigger Cloudflare Turnstile on OUP /
        bioRxiv!
-     - When `browser.dispatch.strategy == "opencli_in_configured_browser"`, first run
-       `opencli doctor` and drive the user's running **Microsoft Edge** (or configured Chromium
-       browser) sequentially via `opencli browser get-paper open "<url>"` (always passing a session
-       name!) so existing institutional cookies are reused.
-     - If `opencli` is disconnected or returns `attach_failed` (e.g. another Edge extension
-       injecting `chrome-extension://`), **automatically fall back to opening the exact gap tabs
-       directly in the user's configured browser** (capped at 5 tabs per batch):
+     - **Primary Automatic Path on macOS (`browser.dispatch.strategy == "native_browser_fetch"`)**:
+       Run `get-paper gaps fetch` directly — it opens one temporary tab at a time inside the user's
+       running **Microsoft Edge** (or Chrome/Brave/Arc), reuses existing institutional access,
+       verifies `%PDF-` magic bytes, closes only its temporary tab, and auto-ingests extracted text
+       into SQLite with **zero manual clicking** (immune to `opencli` extension conflicts!):
+       ```bash
+       get-paper gaps fetch --project-dir <dir> --browser "Microsoft Edge" --limit 5 --json
+       ```
+     - **Interactive Fallback ONLY when `gaps fetch` reports `login_required` or `bot_check_blocked`**
+       (or on non-macOS / Safari / Firefox): open those specific remaining DOIs in Edge and never
+       bypass login or CAPTCHA:
        ```bash
        get-paper gaps open --project-dir <dir> --browser "Microsoft Edge" --limit 5 --json
        ```
-     - **Never bypass** paywalls, institutional SSO logins, or Cloudflare/CAPTCHA challenges — pause
-       and let the user authenticate or click Download PDF directly in Edge.
      - **Campus IP / Proxy Diagnostic**: If Elsevier (`403 AUTHENTICATION_ERROR`), Wiley non-OA
-       (`403`), and Nature (*"Access through your institution"*) all deny automatic IP access,
-       inform the user their outbound IP is off-campus or proxied (suggest proxy bypass/direct rules
-       for publisher domains on campus, or CARSI login in Edge).
-   - Once legitimately downloaded PDFs land in `~/Downloads` (or `<project-dir>/pdfs/`), auto-ingest
+       (`403`), and `gaps fetch` (`login_required`) all deny automatic institutional access, inform
+       the user their outbound IP is off-campus or proxied (suggest proxy bypass/direct rules for
+       publisher domains on campus, or CARSI login in Edge).
+   - Once any manually downloaded PDFs land in `~/Downloads` (or `<project-dir>/pdfs/`), auto-ingest
      them with **zero manual renaming** (matches filename stem or page-1 DOI/title):
      ```bash
      get-paper fetch --project-dir <dir> --source local_pdf --pdfs-dir ~/Downloads --tier all --json
@@ -230,7 +232,7 @@ Explicitly report to the researcher (see [references/calibration-checklist.md](.
 | Backfill missing abstracts & IDs | `get-paper enrich --project-dir <dir> --fill-ids --requeue --json` |
 | Generate reading queue | `get-paper queue --project-dir <dir> --top 30 --json` |
 | Fetch compliant full texts | `get-paper fetch --project-dir <dir> --tier must_read --json` |
-| List/open entitlement gaps | `get-paper gaps list --project-dir <dir> --json` / `get-paper gaps open --project-dir <dir> --browser "Microsoft Edge" --limit 5` |
+| List/auto-fetch/open gaps | `get-paper gaps list --project-dir <dir> --json` / `get-paper gaps fetch --project-dir <dir> --browser "Microsoft Edge" --limit 5 --json` / `get-paper gaps open --project-dir <dir> --browser "Microsoft Edge" --limit 5` |
 | Auto-ingest downloaded PDFs | `get-paper fetch --project-dir <dir> --source local_pdf --pdfs-dir ~/Downloads --recursive --json` |
 | Prepare extraction batch | `get-paper extract prepare --project-dir <dir> --tier must_read --batch-size 10 --include-full-text --json` |
 | Validate & save extractions | `get-paper extract apply --project-dir <dir> --input <file> --model <id> --json` |

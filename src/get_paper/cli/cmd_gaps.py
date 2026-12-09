@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
+import time
 import webbrowser
 from pathlib import Path
 from typing import Any
@@ -19,8 +20,14 @@ from get_paper.cli.common import (
     fail_cli,
     load_project_config,
 )
+from get_paper.connectors.browser_fetch import (
+    candidate_pdf_urls_for_paper,
+    save_pdf_via_macos_browser,
+    supports_native_browser_save,
+)
 from get_paper.db.repository import Repository
 from get_paper.models import FullTextRecord, PaperRecord
+from get_paper.pipelines.fetch import run_fetch_pipeline
 from get_paper.user_config import (
     UserConfigError,
     resolve_effective_browser_prefs,
@@ -61,9 +68,15 @@ def compute_browser_dispatch(
     mode: str,
     resolved_app: str | None,
     opencli_available: bool,
+    native_save_supported: bool | None = None,
 ) -> dict[str, Any]:
     """Recommend deterministic Layer-2 browser execution strategy honoring user's chosen app."""
     is_chromium = bool(resolved_app and resolved_app.lower() in CHROMIUM_BROWSERS)
+    can_native_save = (
+        supports_native_browser_save(resolved_app)
+        if native_save_supported is None
+        else native_save_supported
+    )
 
     if mode == "zotero":
         return {
@@ -81,18 +94,30 @@ def compute_browser_dispatch(
         return {
             "strategy": "opencli_in_configured_browser"
             if opencli_available
-            else "system_browser_open",
-            "fallback": "system_browser_open",
+            else ("native_browser_fetch" if can_native_save else "system_browser_open"),
+            "fallback": "native_browser_fetch" if can_native_save else "system_browser_open",
             "use_host_webview": False,
             "reason": (
                 f"Drive running {resolved_app or 'browser'} via `opencli browser` to reuse institutional cookies; "
-                f"fall back to `get-paper gaps open` in {resolved_app or 'the configured browser'} on attach/extension errors."
+                f"fall back to `get-paper gaps fetch` in {resolved_app or 'the configured browser'} on attach/extension errors."
             ),
         }
 
     # mode == "agent": NEVER override an explicitly chosen desktop browser (e.g. Microsoft Edge)
     # with an isolated cookie-less webview that lacks institutional CARSI/library sessions!
     if resolved_app:
+        if can_native_save:
+            return {
+                "strategy": "native_browser_fetch",
+                "fallback": "system_browser_open",
+                "use_host_webview": False,
+                "reason": (
+                    f'User configured `{resolved_app}` on macOS: run `get-paper gaps fetch --browser "{resolved_app}"` '
+                    f"to automatically save entitled PDFs directly from `{resolved_app}` (reusing institutional cookies, "
+                    "immune to opencli extension conflicts, zero manual clicking) and ingest into SQLite; "
+                    f"only fall back to `get-paper gaps open` if a publisher truly requires interactive SSO login."
+                ),
+            }
         if opencli_available and is_chromium:
             return {
                 "strategy": "opencli_in_configured_browser",
@@ -254,6 +279,9 @@ def gaps_list(
     )
     dl_dir = b_prefs.downloads_dir or "~/Downloads"
     browser_flag = f' --browser "{resolved_app}"' if resolved_app else ""
+    fetch_command = (
+        f"get-paper gaps fetch --project-dir {resolved_dir}{browser_flag} --limit 5 --json"
+    )
     open_command = f"get-paper gaps open --project-dir {resolved_dir}{browser_flag} --limit 5"
     ingest_command = (
         f"get-paper fetch --project-dir {resolved_dir} --source local_pdf "
@@ -273,7 +301,9 @@ def gaps_list(
             "downloads_dir": b_prefs.downloads_dir,
             "downloads_dir_source": b_prefs.downloads_dir_source,
             "opencli_available": opencli_available,
+            "native_save_supported": supports_native_browser_save(resolved_app),
             "dispatch": dispatch,
+            "fetch_command": fetch_command,
             "open_command": open_command,
             "ingest_command": ingest_command,
         },
@@ -424,3 +454,191 @@ def gaps_open(
 
     if errors:
         raise typer.Exit(code=EXIT_VALIDATION)
+
+
+@gaps_app.command("fetch")
+def gaps_fetch(
+    project_dir: Path = typer.Option(
+        Path("."),
+        "--project-dir",
+        "-C",
+        help="Research project directory containing literature.yml.",
+    ),
+    tier: str = typer.Option(
+        "must_read",
+        "--tier",
+        help="Queue tier to fetch gaps for: must_read | skim | check_entitlement | all.",
+    ),
+    paper: list[str] | None = typer.Option(
+        None,
+        "--paper",
+        help="Specific paper citekey/DOI/paper_id to fetch via configured browser (repeatable; overrides --tier).",
+    ),
+    browser: str | None = typer.Option(
+        None,
+        "--browser",
+        "-b",
+        help="Override Chromium browser app on macOS (e.g. 'Microsoft Edge', 'Google Chrome', 'Brave Browser', 'Arc').",
+    ),
+    limit: int = typer.Option(
+        5,
+        "--limit",
+        "-n",
+        min=1,
+        max=10,
+        help="Max gap papers to fetch sequentially (hard-capped at 10 to stay polite).",
+    ),
+    delay: float = typer.Option(
+        1.5,
+        "--delay",
+        min=0.5,
+        max=15.0,
+        help="Polite delay in seconds between consecutive browser tab requests.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Preview candidate publisher PDF URLs without opening browser tabs or saving files.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
+) -> None:
+    """Automatically save entitled gap PDFs via your running macOS Edge/Chrome browser and ingest them."""
+    resolved_dir = project_dir.resolve()
+    config = load_project_config(resolved_dir, as_json=json_output)
+
+    try:
+        b_prefs = resolve_effective_browser_prefs(cli_app=browser)
+    except UserConfigError as exc:
+        fail_cli(str(exc), as_json=json_output, code=EXIT_VALIDATION)
+
+    resolved_app = resolve_browser_app_name(b_prefs.app) or "Microsoft Edge"
+    if not dry_run and not supports_native_browser_save(resolved_app):
+        fail_cli(
+            f"`get-paper gaps fetch` requires macOS with a Chromium browser "
+            f"(Microsoft Edge, Google Chrome, Brave Browser, Arc, Chromium); got `{resolved_app}` on `{sys.platform}`. "
+            "Use `get-paper gaps open` instead.",
+            as_json=json_output,
+            code=EXIT_VALIDATION,
+        )
+
+    pdfs_dir = resolved_dir / "pdfs"
+    results: list[dict[str, Any]] = []
+    fetched_count = 0
+    blocked_count = 0
+
+    with Repository.for_project(resolved_dir) as repo:
+        gap_items = collect_gap_items(repo, tier=tier, paper_refs=paper, limit=limit)
+        for idx, it in enumerate(gap_items):
+            p_rec = repo.get_paper(it["paper_id"])
+            if p_rec is None:
+                continue
+            ck = p_rec.citekey or p_rec.id
+            candidates = candidate_pdf_urls_for_paper(p_rec)
+
+            if dry_run:
+                results.append(
+                    {
+                        "citekey": ck,
+                        "doi": p_rec.get_identifier("doi"),
+                        "browser": resolved_app,
+                        "status": "dry_run",
+                        "candidate_urls": candidates,
+                        "dest_pdf": str(pdfs_dir / f"{ck}.pdf"),
+                    }
+                )
+                continue
+
+            if idx > 0:
+                time.sleep(delay)
+
+            attempt = save_pdf_via_macos_browser(
+                paper=p_rec,
+                dest_pdf_path=pdfs_dir / f"{ck}.pdf",
+                browser_app=resolved_app,
+            )
+
+            if attempt.status == "saved" and attempt.pdf_path is not None:
+                ingest = run_fetch_pipeline(
+                    project_dir=resolved_dir,
+                    config=config,
+                    repo=repo,
+                    source="local_pdf",
+                    paper_refs=[p_rec.id],
+                    explicit_pdf=attempt.pdf_path,
+                    limit=1,
+                    force=True,
+                )
+                ingested_ok = ingest.fetched_count == 1
+                char_count = ingest.items[0].char_count if ingest.items else 0
+                if ingested_ok:
+                    fetched_count += 1
+                results.append(
+                    {
+                        "citekey": ck,
+                        "doi": p_rec.get_identifier("doi"),
+                        "browser": resolved_app,
+                        "status": "fetched" if ingested_ok else "extract_failed",
+                        "pdf_path": str(attempt.pdf_path),
+                        "char_count": char_count,
+                        "final_url": attempt.final_url,
+                        "note": (
+                            f"Saved via {resolved_app} ({attempt.pdf_path.name}) and ingested ({char_count} chars)."
+                            if ingested_ok
+                            else (
+                                ingest.items[0].entitlement_note
+                                if ingest.items
+                                else "PDF saved but text extraction failed."
+                            )
+                        ),
+                    }
+                )
+            else:
+                blocked_count += 1
+                results.append(
+                    {
+                        "citekey": ck,
+                        "doi": p_rec.get_identifier("doi"),
+                        "browser": resolved_app,
+                        "status": attempt.status,
+                        "pdf_path": None,
+                        "char_count": 0,
+                        "final_url": attempt.final_url,
+                        "note": attempt.note,
+                    }
+                )
+
+    payload = {
+        "ok": True,
+        "dry_run": dry_run,
+        "browser_app": resolved_app,
+        "requested": len(results),
+        "fetched": fetched_count,
+        "not_fetched": blocked_count,
+        "items": results,
+    }
+    if json_output:
+        emit_json(payload)
+        return
+
+    verb = "Dry-run preview" if dry_run else "Browser PDF fetch complete"
+    console.print(
+        f"[bold green]{verb}[/bold green] via `{resolved_app}` "
+        f"(requested={len(results)}, fetched={fetched_count}, remaining={blocked_count})"
+    )
+    if results:
+        table = Table(show_header=True, header_style="bold")
+        table.add_column("Citekey")
+        table.add_column("Status")
+        table.add_column("Chars", justify="right")
+        table.add_column("Details")
+        for r in results:
+            detail = (
+                ", ".join(r.get("candidate_urls", [])[:2]) if dry_run else str(r.get("note", ""))
+            )
+            table.add_row(
+                r["citekey"],
+                r["status"],
+                str(r.get("char_count") or "-"),
+                detail[:95],
+            )
+        console.print(table)
