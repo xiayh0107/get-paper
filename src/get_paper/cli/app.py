@@ -7,6 +7,7 @@ import typer
 from get_paper import __version__
 from get_paper.cli.cmd_audit import audit_command, dedup_app, review_app
 from get_paper.cli.cmd_config import config_app
+from get_paper.cli.cmd_enrich import enrich_command
 from get_paper.cli.cmd_extract import extract_app
 from get_paper.cli.cmd_fetch import fetch_command
 from get_paper.cli.cmd_gaps import gaps_app
@@ -53,6 +54,7 @@ app.command("init")(init_command)
 app.command("search")(search_command)
 app.command("lookup")(lookup_command)
 app.command("sync")(sync_command)
+app.command("enrich")(enrich_command)
 app.command("queue")(queue_command)
 app.command("fetch")(fetch_command)
 app.command("graph")(graph_command)
