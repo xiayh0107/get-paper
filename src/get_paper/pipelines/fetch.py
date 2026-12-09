@@ -13,6 +13,7 @@ from get_paper.connectors.elsevier import ElsevierConnector, FullTextFetchResult
 from get_paper.connectors.fulltext import (
     EuropePMCConnector,
     LocalPDFIndex,
+    NCBIPMCConnector,
     fetch_openalex_oa_url,
     resolve_local_pdf,
 )
@@ -22,7 +23,16 @@ from get_paper.db.repository import Repository
 from get_paper.models import FullTextRecord, PaperRecord, RunRecord, utc_now_iso
 from get_paper.scheduler.rate_limiter import QuotaExceededError
 
-VALID_FETCH_SOURCES = ("auto", "elsevier", "wiley", "springer", "europe_pmc", "oa", "local_pdf")
+VALID_FETCH_SOURCES = (
+    "auto",
+    "ncbi_pmc",
+    "elsevier",
+    "wiley",
+    "springer",
+    "europe_pmc",
+    "oa",
+    "local_pdf",
+)
 
 
 def _safe_filename(paper: PaperRecord) -> str:
@@ -143,6 +153,7 @@ def run_fetch_pipeline(
     elsevier: ElsevierConnector | None = None,
     wiley: WileyTDMConnector | None = None,
     springer: SpringerNatureConnector | None = None,
+    ncbi_pmc: NCBIPMCConnector | None = None,
     europe_pmc: EuropePMCConnector | None = None,
     oa_client: Any = None,
     tier: str = "must_read",
@@ -190,6 +201,9 @@ def run_fetch_pipeline(
     if springer is not None:
         springer.run_id = run.id
         springer.usage_callback = repo.record_api_usage
+    if ncbi_pmc is not None:
+        ncbi_pmc.run_id = run.id
+        ncbi_pmc.usage_callback = repo.record_api_usage
     if europe_pmc is not None:
         europe_pmc.run_id = run.id
         europe_pmc.usage_callback = repo.record_api_usage
@@ -282,7 +296,9 @@ def run_fetch_pipeline(
                 planned_channels: list[str] = []
                 if source in ("auto", "local_pdf"):
                     planned_channels.append("local_pdf")
-                if source in ("auto", "europe_pmc"):
+                if source in ("auto", "ncbi_pmc") and ncbi_pmc is not None:
+                    planned_channels.append("ncbi_pmc")
+                if source in ("auto", "europe_pmc") and europe_pmc is not None:
                     planned_channels.append("europe_pmc")
                 if (
                     source in ("auto", "elsevier")
@@ -346,9 +362,14 @@ def run_fetch_pipeline(
                 elsevier=elsevier,
                 wiley=wiley,
                 springer=springer,
+                ncbi_pmc=ncbi_pmc,
                 europe_pmc=europe_pmc,
                 oa_client=oa_client,
             )
+
+            # Persist any newly discovered identifiers (e.g. pmid / pmcid from NCBI PubMed)
+            for id_type, id_val in (result.discovered_identifiers or {}).items():
+                repo.add_paper_identifier(paper.id, id_type, id_val, result.source)
 
             # Backfill missing abstract in SQLite if any source supplied one
             backfilled = False
@@ -455,11 +476,13 @@ def _resolve_single_paper(
     elsevier: ElsevierConnector | None,
     wiley: WileyTDMConnector | None,
     springer: SpringerNatureConnector | None,
+    ncbi_pmc: NCBIPMCConnector | None,
     europe_pmc: EuropePMCConnector | None,
     oa_client: Any,
 ) -> FullTextFetchResult:
     """Attempt compliant retrieval channels in priority order and preserve best diagnostic status."""
     best_abstract: str | None = None
+    discovered_ids: dict[str, str] = {}
     attempts: list[FullTextFetchResult] = []
 
     # 1. Local user PDF (explicit --pdf or filename / first-page DOI+title match in pdfs/Downloads/Zotero)
@@ -476,14 +499,29 @@ def _resolve_single_paper(
             return res_pdf
         attempts.append(res_pdf)
 
-    # 2. Europe PMC Open Access / PMC JATS XML (free, zero quota)
+    # 2a. Official NCBI PMC E-utilities JATS XML (fast, reliable, covers OA + NIHMS author manuscripts)
+    if source in ("auto", "ncbi_pmc") and ncbi_pmc is not None:
+        res_pmc = ncbi_pmc.fetch_full_text(paper)
+        if res_pmc.abstract_backfill and not best_abstract:
+            best_abstract = res_pmc.abstract_backfill
+        if res_pmc.discovered_identifiers:
+            discovered_ids.update(res_pmc.discovered_identifiers)
+        if res_pmc.status == "fetched":
+            return res_pmc
+        if source == "ncbi_pmc":
+            return res_pmc
+        attempts.append(res_pmc)
+
+    # 2b. Europe PMC Open Access / PMC JATS XML (free fallback)
     if source in ("auto", "europe_pmc") and europe_pmc is not None:
         res_epmc = europe_pmc.fetch_full_text(paper)
         if res_epmc.abstract_backfill and not best_abstract:
             best_abstract = res_epmc.abstract_backfill
         if res_epmc.status == "fetched":
+            res_epmc.discovered_identifiers.update(discovered_ids)
             return res_epmc
         if source == "europe_pmc":
+            res_epmc.discovered_identifiers.update(discovered_ids)
             return res_epmc
         attempts.append(res_epmc)
 
@@ -656,6 +694,8 @@ def _resolve_single_paper(
         for att in attempts:
             if att.status == priority_status:
                 att.abstract_backfill = att.abstract_backfill or best_abstract
+                if discovered_ids:
+                    att.discovered_identifiers.update(discovered_ids)
                 return att
 
     # Non-OA paper with no institutional API configured
@@ -665,6 +705,7 @@ def _resolve_single_paper(
             source="none",
             access_type="none",
             abstract_backfill=best_abstract,
+            discovered_identifiers=discovered_ids,
             entitlement_note=(
                 "Non-OA paper under allow_full_text_mining='oa_only'. Set "
                 "allow_full_text_mining: entitlement_required or drop a campus-downloaded PDF into pdfs/."
@@ -680,5 +721,6 @@ def _resolve_single_paper(
         source="none",
         access_type="none",
         abstract_backfill=best_abstract,
+        discovered_identifiers=discovered_ids,
         entitlement_note=note,
     )

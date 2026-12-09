@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
 
@@ -45,6 +45,7 @@ class FullTextFetchResult:
     abstract_backfill: str | None = None
     entitlement_note: str = ""
     source_url: str | None = None
+    discovered_identifiers: dict[str, str] = field(default_factory=dict)
 
 
 def _local_name(tag: str) -> str:

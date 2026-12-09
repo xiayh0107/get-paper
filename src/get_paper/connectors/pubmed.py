@@ -19,7 +19,7 @@ import httpx
 
 from get_paper import __version__
 from get_paper.connectors.base import RawRecordBatch, SourceConnector
-from get_paper.connectors.openalex import normalize_doi
+from get_paper.connectors.openalex import normalize_doi, normalize_pmcid
 from get_paper.models import (
     AffiliationRecord,
     ApiUsageRecord,
@@ -159,16 +159,25 @@ def parse_pubmed_xml(xml_text: str) -> list[dict[str, Any]]:
                         if m:
                             year = int(m.group(0))
 
-        # DOI & PMCID
+        # DOI & PMCID — strictly read the article's own PubmedData/ArticleIdList,
+        # NOT descendant ReferenceList/Reference/ArticleIdList elements!
         doi: str | None = None
         pmcid: str | None = None
-        for aid in article.findall(".//ArticleIdList/ArticleId"):
+        for aid in article.findall("./PubmedData/ArticleIdList/ArticleId"):
             id_type = (aid.get("IdType") or "").lower()
             val = (aid.text or "").strip()
-            if id_type == "doi" and val:
+            if id_type == "doi" and val and not doi:
                 doi = normalize_doi(val)
-            elif id_type == "pmc" and val:
-                pmcid = val.upper() if val.upper().startswith("PMC") else f"PMC{val}"
+            elif id_type == "pmc" and val and not pmcid:
+                pmcid = normalize_pmcid(val)
+
+        if not doi and art is not None:
+            for eloc in art.findall("./ELocationID"):
+                if (eloc.get("EIdType") or "").lower() == "doi":
+                    val = _elem_text(eloc)
+                    if val:
+                        doi = normalize_doi(val)
+                        break
 
         # MeSH terms & Publication types
         mesh_terms = [
@@ -588,6 +597,53 @@ class PubMedConnector(SourceConnector):
             identifiers=identifiers,
             authors=authors,
         )
+
+    def lookup_records_by_dois(
+        self,
+        dois: list[str],
+        *,
+        batch_size: int = 20,
+    ) -> tuple[dict[str, dict[str, Any]], int, int]:
+        """Batch-resolve normalized DOIs to parsed PubMed records via `esearch` OR-batches + `efetch`.
+
+        Only returns exact normalized DOI matches to guarantee zero false positives.
+        Returns `(records_by_norm_doi, requests_made, cache_hits)`.
+        """
+        norm_dois = list(dict.fromkeys(d for raw in dois if (d := normalize_doi(raw)) is not None))
+        if not norm_dois:
+            return {}, 0, 0
+
+        target_set = set(norm_dois)
+        matched_pmids: list[str] = []
+        requests_made = 0
+        cache_hits = 0
+
+        for idx in range(0, len(norm_dois), batch_size):
+            chunk = norm_dois[idx : idx + batch_size]
+            term = " OR ".join(f'"{doi}"[doi]' for doi in chunk)
+            try:
+                pmids, _, hit = self.esearch(term, retmax=len(chunk) * 2)
+            except Exception:
+                continue
+            if hit:
+                cache_hits += 1
+            else:
+                requests_made += 1
+            matched_pmids.extend(pmids)
+
+        if not matched_pmids:
+            return {}, requests_made, cache_hits
+
+        recs, ef_reqs, ef_hits = self.fetch_raw_by_pmids(matched_pmids)
+        requests_made += ef_reqs
+        cache_hits += ef_hits
+
+        by_doi: dict[str, dict[str, Any]] = {}
+        for rec in recs:
+            rec_doi = normalize_doi(rec.get("doi"))
+            if rec_doi and rec_doi in target_set and rec_doi not in by_doi:
+                by_doi[rec_doi] = rec
+        return by_doi, requests_made, cache_hits
 
     def fetch_by_ids(self, source_ids: list[str]) -> list[PaperRecord]:
         """Batch-fetch PubMed articles by PMIDs and normalize to PaperRecords."""

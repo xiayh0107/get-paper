@@ -38,6 +38,24 @@ def normalize_doi(raw: str | None) -> str | None:
     return cleaned or None
 
 
+def normalize_pmcid(raw: str | None) -> str | None:
+    """Normalize any PMCID variant (URL, bare digits, lowercase) to canonical `PMC<digits>`."""
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    cleaned = re.sub(
+        r"^https?://(?:www\.|pmc\.)?ncbi\.nlm\.nih\.gov/(?:pmc/)?articles/",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = cleaned.strip().strip("/")
+    m = re.fullmatch(r"(?:pmc)?(\d+)", cleaned, flags=re.IGNORECASE)
+    if not m:
+        return None
+    return f"PMC{m.group(1)}"
+
+
 def strip_openalex_prefix(raw: str | None) -> str | None:
     if not raw:
         return None
@@ -362,9 +380,7 @@ class OpenAlexConnector(SourceConnector):
         ids_obj = raw_record.get("ids") or {}
         doi = normalize_doi(raw_record.get("doi") or ids_obj.get("doi"))
         pmid = strip_id_prefix(ids_obj.get("pmid"), r"^https?://pubmed\.ncbi\.nlm\.nih\.gov/")
-        pmcid = strip_id_prefix(
-            ids_obj.get("pmcid"), r"^https?://(www\.)?ncbi\.nlm\.nih\.gov/pmc/articles/"
-        )
+        pmcid = normalize_pmcid(ids_obj.get("pmcid"))
 
         identifiers: list[Identifier] = []
         if doi:

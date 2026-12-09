@@ -17,8 +17,9 @@ from typing import Any
 import httpx
 
 from get_paper import __version__
-from get_paper.connectors.elsevier import FullTextFetchResult
-from get_paper.connectors.openalex import normalize_doi
+from get_paper.connectors.elsevier import NON_ELSEVIER_PREPRINT_PREFIXES, FullTextFetchResult
+from get_paper.connectors.openalex import normalize_doi, normalize_pmcid
+from get_paper.connectors.pubmed import PUBMED_BASE_URL, PUBMED_TOOL_NAME, PubMedConnector
 from get_paper.models import ApiUsageRecord, PaperRecord
 from get_paper.scheduler.rate_limiter import TokenBucketRateLimiter
 
@@ -188,8 +189,9 @@ class _IndexedPDF:
     path: Path
     stem_lower: str
     dois: set[str] = field(default_factory=set)
-    preview_norm: str = ""
-    preview_tokens: set[str] = field(default_factory=set)
+    header_dois: set[str] = field(default_factory=set)
+    header_norm: str = ""
+    header_tokens: set[str] = field(default_factory=set)
 
 
 class LocalPDFIndex:
@@ -248,15 +250,19 @@ class LocalPDFIndex:
         for pdf_path in self._discover_pdfs():
             preview = extract_preview_from_pdf_file(pdf_path, max_pages=2)
             preview_head = preview[:3500]
-            norm = _norm_title_alnum(preview_head)
-            tokens = {t for t in norm.split() if len(t) >= 3}
+            # Titles & article DOIs live in the top header block of page 1 — NEVER match
+            # loose bag-of-words across the abstract/introduction where cited papers appear.
+            title_region = preview[:900]
+            header_norm = _norm_title_alnum(title_region)
+            header_tokens = {t for t in header_norm.split() if len(t) >= 3}
             indexed.append(
                 _IndexedPDF(
                     path=pdf_path,
                     stem_lower=pdf_path.stem.lower(),
                     dois=extract_dois_from_text(preview_head),
-                    preview_norm=norm,
-                    preview_tokens=tokens,
+                    header_dois=extract_dois_from_text(preview[:1200]),
+                    header_norm=header_norm,
+                    header_tokens=header_tokens,
                 )
             )
         self._content_indexed = indexed
@@ -298,7 +304,7 @@ class LocalPDFIndex:
             if p.stem.lower() in stems:
                 return p, "filename"
 
-        # Pass 2: Content-aware match on page 1-2 (DOI exact match -> title match)
+        # Pass 2: Content-aware match on page 1-2 (DOI exact match -> page-1 header title match)
         indexed = self._ensure_content_index()
         paper_doi = normalize_doi(paper.get_identifier("doi"))
         if paper_doi:
@@ -309,17 +315,21 @@ class LocalPDFIndex:
         norm_title = _norm_title_alnum(paper.title)
         if len(norm_title) >= 24:
             for item in indexed:
-                if norm_title in item.preview_norm:
+                if norm_title in item.header_norm:
                     return item.path, "pdf_first_page_title"
 
+        # Strict fuzzy title fallback: ONLY against page-1 header (<=900 chars) AND never
+        # against a PDF whose own page-1 header declares a different article DOI.
         title_tokens = {t for t in norm_title.split() if len(t) >= 3}
         if len(title_tokens) >= 5:
             best_path: Path | None = None
             best_ratio = 0.0
             for item in indexed:
-                if not item.preview_tokens:
+                if not item.header_tokens:
                     continue
-                ratio = len(title_tokens & item.preview_tokens) / len(title_tokens)
+                if paper_doi and item.header_dois and paper_doi not in item.header_dois:
+                    continue
+                ratio = len(title_tokens & item.header_tokens) / len(title_tokens)
                 if ratio >= 0.85 and ratio > best_ratio:
                     best_ratio = ratio
                     best_path = item.path
@@ -502,7 +512,7 @@ class EuropePMCConnector:
         self._client = client or httpx.Client(
             base_url=EUROPE_PMC_BASE_URL,
             headers={"User-Agent": f"get-paper/{__version__}"},
-            timeout=30.0,
+            timeout=httpx.Timeout(10.0, connect=5.0),
             follow_redirects=True,
         )
 
@@ -524,14 +534,17 @@ class EuropePMCConnector:
 
     def lookup_pmcid(self, paper: PaperRecord) -> tuple[str | None, str | None, bool]:
         """Find `(pmcid, abstract_backfill, is_open_access)` via Europe PMC search."""
-        existing_pmcid = paper.get_identifier("pmcid")
+        existing_pmcid = normalize_pmcid(paper.get_identifier("pmcid"))
         if existing_pmcid:
             return existing_pmcid, None, True
 
         doi = paper.get_identifier("doi")
         pmid = paper.get_identifier("pmid")
-        if doi:
-            query = f'DOI:"{normalize_doi(doi) or doi}"'
+        norm_doi = normalize_doi(doi)
+        if norm_doi and any(norm_doi.startswith(p) for p in ("10.48550/", "10.2139/")):
+            return None, None, False
+        if norm_doi:
+            query = f'DOI:"{norm_doi}"'
         elif pmid:
             query = f"EXT_ID:{pmid} AND SRC:MED"
         else:
@@ -559,14 +572,14 @@ class EuropePMCConnector:
             return None, None, False
 
         item = results[0]
-        pmcid = item.get("pmcid")
+        pmcid = normalize_pmcid(item.get("pmcid"))
         abstract_raw = item.get("abstractText")
         abstract = (
             _collapse_ws(re.sub(r"<[^>]+>", " ", str(abstract_raw))) if abstract_raw else None
         )
         is_oa = str(item.get("isOpenAccess", "")).upper() == "Y"
         in_pmc = str(item.get("inPMC", "")).upper() == "Y"
-        return (str(pmcid) if pmcid and (is_oa or in_pmc) else None), abstract, (is_oa or in_pmc)
+        return (pmcid if pmcid and (is_oa or in_pmc) else None), abstract, (is_oa or in_pmc)
 
     def fetch_full_text(self, paper: PaperRecord) -> FullTextFetchResult:
         """Fetch legal OA/PMC JATS full-text XML from Europe PMC when available."""
@@ -630,6 +643,197 @@ class EuropePMCConnector:
 
 
 # ---------------------------------------------------------------------------
+# NCBI PMC Official E-utilities JATS Full-Text XML Resolver (`db=pmc`)
+# ---------------------------------------------------------------------------
+
+
+class NCBIPMCConnector:
+    """Official NCBI E-utilities PMC JATS XML full-text resolver (`efetch.fcgi?db=pmc`).
+
+    Covers both PMC Open Access subset AND NIHMS/author manuscripts where full XML is
+    officially served via E-utilities, and can auto-resolve missing `pmcid` via PubMed.
+    """
+
+    source_name = "ncbi_pmc"
+
+    def __init__(
+        self,
+        *,
+        email: str | None = None,
+        api_key: str | None = None,
+        requests_per_second: float | None = None,
+        pubmed: PubMedConnector | None = None,
+        rate_limiter: TokenBucketRateLimiter | None = None,
+        client: httpx.Client | None = None,
+        usage_callback: Callable[[ApiUsageRecord], None] | None = None,
+        run_id: str | None = None,
+    ) -> None:
+        self.email = email
+        self.api_key = api_key
+        self.pubmed = pubmed
+        default_rps = 9.0 if api_key else 2.8
+        rps = requests_per_second if requests_per_second is not None else default_rps
+        self.rate_limiter = rate_limiter or TokenBucketRateLimiter(rps)
+        self.usage_callback = usage_callback
+        self.run_id = run_id
+        self._owns_client = client is None
+        self._client = client or httpx.Client(
+            base_url=PUBMED_BASE_URL,
+            headers={"User-Agent": f"get-paper/{__version__}"},
+            timeout=25.0,
+            follow_redirects=True,
+        )
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> NCBIPMCConnector:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def _record_usage(self, api_name: str) -> None:
+        if self.usage_callback is not None and self.run_id is not None:
+            self.usage_callback(
+                ApiUsageRecord(run_id=self.run_id, api_name=api_name, request_count=1)
+            )
+
+    def _resolve_pmcid(self, paper: PaperRecord) -> tuple[str | None, str | None, dict[str, str]]:
+        """Resolve `(pmcid, abstract_backfill, discovered_ids)` using existing IDs or PubMed."""
+        discovered: dict[str, str] = {}
+        existing_pmcid = normalize_pmcid(paper.get_identifier("pmcid"))
+        if existing_pmcid:
+            return existing_pmcid, None, discovered
+
+        if self.pubmed is None:
+            return None, None, discovered
+
+        if self.run_id and not self.pubmed.run_id:
+            self.pubmed.run_id = self.run_id
+        if self.usage_callback and self.pubmed.usage_callback is None:
+            self.pubmed.usage_callback = self.usage_callback
+
+        pmid = paper.get_identifier("pmid")
+        if pmid:
+            try:
+                recs, _, _ = self.pubmed.fetch_raw_by_pmids([pmid])
+            except Exception:
+                recs = []
+            if recs:
+                rec = recs[0]
+                pmcid = normalize_pmcid(rec.get("pmcid"))
+                if pmcid:
+                    discovered["pmcid"] = pmcid
+                return pmcid, rec.get("abstract"), discovered
+            return None, None, discovered
+
+        doi = normalize_doi(paper.get_identifier("doi"))
+        if not doi or any(doi.startswith(p) for p in NON_ELSEVIER_PREPRINT_PREFIXES):
+            return None, None, discovered
+        if doi.startswith("10.2139/"):  # SSRN
+            return None, None, discovered
+
+        try:
+            by_doi, _, _ = self.pubmed.lookup_records_by_dois([doi])
+        except Exception:
+            by_doi = {}
+        rec = by_doi.get(doi)
+        if not rec:
+            return None, None, discovered
+
+        if rec.get("pmid"):
+            discovered["pmid"] = str(rec["pmid"])
+        pmcid = normalize_pmcid(rec.get("pmcid"))
+        if pmcid:
+            discovered["pmcid"] = pmcid
+        return pmcid, rec.get("abstract"), discovered
+
+    def fetch_full_text(self, paper: PaperRecord) -> FullTextFetchResult:
+        """Fetch official PMC JATS full-text XML via NCBI E-utilities (`db=pmc`)."""
+        pmcid, abstract_meta, discovered = self._resolve_pmcid(paper)
+        if not pmcid:
+            return FullTextFetchResult(
+                status="not_found",
+                source=self.source_name,
+                access_type="none",
+                abstract_backfill=abstract_meta,
+                entitlement_note="No PMCID available for NCBI PMC full-text retrieval.",
+                discovered_identifiers=discovered,
+            )
+
+        params = {
+            "db": "pmc",
+            "id": pmcid,
+            "retmode": "xml",
+            "tool": PUBMED_TOOL_NAME,
+        }
+        if self.email:
+            params["email"] = self.email
+        if self.api_key:
+            params["api_key"] = self.api_key
+
+        url = f"{PUBMED_BASE_URL}/efetch.fcgi"
+        self.rate_limiter.acquire()
+        try:
+            resp = self._client.get(url, params=params)
+            self._record_usage("ncbi_pmc_fulltext")
+        except httpx.HTTPError as exc:
+            return FullTextFetchResult(
+                status="failed",
+                source=self.source_name,
+                access_type="open_access",
+                abstract_backfill=abstract_meta,
+                entitlement_note=f"NCBI PMC network error for {pmcid}: {exc}",
+                source_url=f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/",
+                discovered_identifiers=discovered,
+            )
+
+        pmc_web_url = f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/"
+        if resp.status_code != 200:
+            return FullTextFetchResult(
+                status="not_found",
+                source=self.source_name,
+                access_type="none",
+                abstract_backfill=abstract_meta,
+                entitlement_note=f"NCBI PMC efetch returned HTTP {resp.status_code} for {pmcid}.",
+                source_url=pmc_web_url,
+                discovered_identifiers=discovered,
+            )
+
+        full_text, abstract_xml = parse_jats_xml(resp.text)
+        best_abs = abstract_xml or abstract_meta
+        if not full_text:
+            restricted_hint = (
+                "Publisher restricts PMC XML distribution for this article."
+                if "does not allow downloading of the full text in XML form" in resp.text
+                else f"NCBI PMC {pmcid} XML contained no extractable body sections."
+            )
+            return FullTextFetchResult(
+                status="not_found",
+                source=self.source_name,
+                access_type="none",
+                abstract_backfill=best_abs,
+                entitlement_note=restricted_hint,
+                source_url=pmc_web_url,
+                discovered_identifiers=discovered,
+            )
+
+        return FullTextFetchResult(
+            status="fetched",
+            source=self.source_name,
+            access_type="open_access",
+            content_format="xml_parsed",
+            text=full_text,
+            abstract_backfill=best_abs,
+            entitlement_note=f"Retrieved JATS full-text XML via official NCBI PMC E-utilities ({pmcid}).",
+            source_url=pmc_web_url,
+            discovered_identifiers=discovered,
+        )
+
+
+# ---------------------------------------------------------------------------
 # OpenAlex Open Access URL Resolver (OA PDF / OA HTML)
 # ---------------------------------------------------------------------------
 
@@ -673,47 +877,82 @@ def fetch_openalex_oa_url(
         follow_redirects=True,
     )
     try:
-        resp = http_client.get(paper.oa_url)
-    except httpx.HTTPError as exc:
-        return FullTextFetchResult(
-            status="failed",
-            source="openalex_oa",
-            access_type="open_access",
-            entitlement_note=f"Network error fetching OA URL: {exc}",
-            source_url=paper.oa_url,
-        )
+        try:
+            resp = http_client.get(paper.oa_url)
+        except httpx.HTTPError as exc:
+            return FullTextFetchResult(
+                status="failed",
+                source="openalex_oa",
+                access_type="open_access",
+                entitlement_note=f"Network error fetching OA URL: {exc}",
+                source_url=paper.oa_url,
+            )
+
+        if resp.status_code in (401, 403):
+            return FullTextFetchResult(
+                status="entitlement_denied",
+                source="openalex_oa",
+                access_type="none",
+                entitlement_note=f"OA URL returned HTTP {resp.status_code} (host blocked or requires browser auth).",
+                source_url=paper.oa_url,
+            )
+        if resp.status_code != 200:
+            return FullTextFetchResult(
+                status="not_found",
+                source="openalex_oa",
+                access_type="none",
+                entitlement_note=f"OA URL returned HTTP {resp.status_code}.",
+                source_url=paper.oa_url,
+            )
+
+        if len(resp.content) > MAX_OA_DOWNLOAD_BYTES:
+            return FullTextFetchResult(
+                status="failed",
+                source="openalex_oa",
+                access_type="open_access",
+                entitlement_note=f"OA download exceeded {MAX_OA_DOWNLOAD_BYTES // (1024 * 1024)} MB safety limit.",
+                source_url=paper.oa_url,
+            )
+
+        ctype = resp.headers.get("content-type", "").lower()
+        is_pdf = "application/pdf" in ctype or resp.content[:5] == b"%PDF-"
+        source_url_used = paper.oa_url
+
+        # If an OA landing page (e.g. ACL Anthology / repository) advertises <meta name="citation_pdf_url">,
+        # follow the official PDF link instead of treating the metadata HTML page as full text.
+        if not is_pdf and "html" in ctype:
+            m_pdf = re.search(
+                r'<meta\b[^>]*name=["\']citation_pdf_url["\'][^>]*content=["\']([^"\']+)["\']',
+                resp.text[:25000],
+                flags=re.IGNORECASE,
+            ) or re.search(
+                r'<meta\b[^>]*content=["\']([^"\']+)["\'][^>]*name=["\']citation_pdf_url["\']',
+                resp.text[:25000],
+                flags=re.IGNORECASE,
+            )
+            if m_pdf:
+                cand_pdf_url = html.unescape(m_pdf.group(1).strip())
+                if cand_pdf_url.startswith(("http://", "https://")):
+                    try:
+                        pdf_resp = http_client.get(cand_pdf_url)
+                        if (
+                            pdf_resp.status_code == 200
+                            and len(pdf_resp.content) <= MAX_OA_DOWNLOAD_BYTES
+                            and (
+                                "application/pdf"
+                                in pdf_resp.headers.get("content-type", "").lower()
+                                or pdf_resp.content[:5] == b"%PDF-"
+                            )
+                        ):
+                            resp = pdf_resp
+                            is_pdf = True
+                            source_url_used = cand_pdf_url
+                    except httpx.HTTPError:
+                        pass
     finally:
         if owns_client:
             http_client.close()
 
-    if resp.status_code in (401, 403):
-        return FullTextFetchResult(
-            status="entitlement_denied",
-            source="openalex_oa",
-            access_type="none",
-            entitlement_note=f"OA URL returned HTTP {resp.status_code} (host blocked or requires browser auth).",
-            source_url=paper.oa_url,
-        )
-    if resp.status_code != 200:
-        return FullTextFetchResult(
-            status="not_found",
-            source="openalex_oa",
-            access_type="none",
-            entitlement_note=f"OA URL returned HTTP {resp.status_code}.",
-            source_url=paper.oa_url,
-        )
-
-    if len(resp.content) > MAX_OA_DOWNLOAD_BYTES:
-        return FullTextFetchResult(
-            status="failed",
-            source="openalex_oa",
-            access_type="open_access",
-            entitlement_note=f"OA download exceeded {MAX_OA_DOWNLOAD_BYTES // (1024 * 1024)} MB safety limit.",
-            source_url=paper.oa_url,
-        )
-
-    ctype = resp.headers.get("content-type", "").lower()
-    is_pdf = "application/pdf" in ctype or resp.content[:5] == b"%PDF-"
     if is_pdf:
         try:
             text = extract_text_from_pdf_bytes(resp.content)
@@ -723,7 +962,7 @@ def fetch_openalex_oa_url(
                 source="openalex_oa",
                 access_type="open_access",
                 entitlement_note=f"Failed to extract text from OA PDF: {exc}",
-                source_url=paper.oa_url,
+                source_url=source_url_used,
             )
         if len(text) < 400:
             return FullTextFetchResult(
@@ -731,7 +970,7 @@ def fetch_openalex_oa_url(
                 source="openalex_oa",
                 access_type="open_access",
                 entitlement_note="OA PDF yielded too little text (<400 chars).",
-                source_url=paper.oa_url,
+                source_url=source_url_used,
             )
         return FullTextFetchResult(
             status="fetched",
@@ -740,7 +979,7 @@ def fetch_openalex_oa_url(
             content_format="pdf_text",
             text=text,
             entitlement_note="Downloaded and extracted Open Access PDF via oa_url.",
-            source_url=paper.oa_url,
+            source_url=source_url_used,
         )
 
     # Plain text or HTML OA page (skip anti-bot / paywall landing pages)

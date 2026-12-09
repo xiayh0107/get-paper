@@ -16,9 +16,11 @@ from get_paper.cli.common import (
     err_console,
     fail_cli,
     load_project_config,
+    make_pubmed_connector,
 )
 from get_paper.connectors.elsevier import ElsevierConnector
-from get_paper.connectors.fulltext import EuropePMCConnector
+from get_paper.connectors.fulltext import EuropePMCConnector, NCBIPMCConnector
+from get_paper.connectors.pubmed import PubMedConnector
 from get_paper.connectors.springer import SpringerNatureConnector
 from get_paper.connectors.wiley import WileyTDMConnector
 from get_paper.db.repository import Repository
@@ -27,6 +29,7 @@ from get_paper.user_config import (
     UserConfigError,
     resolve_effective_browser_prefs,
     resolve_effective_elsevier_auth,
+    resolve_effective_ncbi_auth,
     resolve_effective_springer_auth,
     resolve_effective_wiley_auth,
 )
@@ -69,7 +72,7 @@ def fetch_command(
         "auto",
         "--source",
         "-s",
-        help="Full-text channel: auto | elsevier | wiley | springer | europe_pmc | oa | local_pdf.",
+        help="Full-text channel: auto | ncbi_pmc | elsevier | wiley | springer | europe_pmc | oa | local_pdf.",
     ),
     limit: int = typer.Option(
         20,
@@ -113,6 +116,7 @@ def fetch_command(
         els_auth = resolve_effective_elsevier_auth()
         wiley_auth = resolve_effective_wiley_auth()
         springer_auth = resolve_effective_springer_auth()
+        ncbi_auth = resolve_effective_ncbi_auth()
         browser_prefs = resolve_effective_browser_prefs()
     except UserConfigError as exc:
         fail_cli(str(exc), as_json=json_output, code=EXIT_VALIDATION)
@@ -152,6 +156,16 @@ def fetch_command(
             tdm_credential=springer_auth.tdm_credential,
             requests_per_second=springer_auth.requests_per_second,
         )
+    pubmed_conn: PubMedConnector | None = None
+    ncbi_pmc_conn: NCBIPMCConnector | None = None
+    if source in ("auto", "ncbi_pmc"):
+        pubmed_conn = make_pubmed_connector(resolved_dir, config, as_json=json_output)
+        ncbi_pmc_conn = NCBIPMCConnector(
+            email=ncbi_auth.email,
+            api_key=ncbi_auth.api_key,
+            requests_per_second=ncbi_auth.requests_per_second,
+            pubmed=pubmed_conn,
+        )
     epmc_conn: EuropePMCConnector | None = (
         EuropePMCConnector() if source in ("auto", "europe_pmc") else None
     )
@@ -165,6 +179,7 @@ def fetch_command(
                 elsevier=elsevier_conn,
                 wiley=wiley_conn,
                 springer=springer_conn,
+                ncbi_pmc=ncbi_pmc_conn,
                 europe_pmc=epmc_conn,
                 tier=tier,
                 paper_refs=paper,
@@ -184,6 +199,10 @@ def fetch_command(
             wiley_conn.close()
         if springer_conn is not None:
             springer_conn.close()
+        if ncbi_pmc_conn is not None:
+            ncbi_pmc_conn.close()
+        if pubmed_conn is not None:
+            pubmed_conn.close()
         if epmc_conn is not None:
             epmc_conn.close()
 

@@ -1119,6 +1119,55 @@ class Repository:
         conn.commit()
         return cur.rowcount > 0
 
+    def add_paper_identifier(self, paper_id: str, id_type: str, id_value: str, source: str) -> bool:
+        """Persist a newly discovered identifier (e.g. `pmid` or `pmcid`) without clobbering."""
+        cleaned = id_value.strip()
+        if not cleaned:
+            return False
+        conn = self.connect()
+        if id_type == "pmcid":
+            # Upgrade legacy unprefixed numeric PMCID rows (e.g. '11725441' -> 'PMC11725441')
+            digits = cleaned.upper().removeprefix("PMC")
+            if digits.isdigit():
+                cleaned = f"PMC{digits}"
+                conn.execute(
+                    "DELETE FROM paper_identifiers WHERE paper_id = ? AND id_type = 'pmcid' AND id_value = ?",
+                    (paper_id, digits),
+                )
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO paper_identifiers (paper_id, id_type, id_value, source)
+            VALUES (?, ?, ?, ?)
+            """,
+            (paper_id, id_type, cleaned, source),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+    def normalize_stored_pmcids(self) -> int:
+        """Normalize legacy bare-digit PMCID rows in `paper_identifiers` to `PMC<digits>`."""
+        conn = self.connect()
+        rows = conn.execute(
+            "SELECT paper_id, id_value, source FROM paper_identifiers WHERE id_type = 'pmcid'"
+        ).fetchall()
+        updated = 0
+        for row in rows:
+            val = str(row["id_value"] or "").strip()
+            if val.isdigit():
+                norm = f"PMC{val}"
+                conn.execute(
+                    "DELETE FROM paper_identifiers WHERE paper_id = ? AND id_type = 'pmcid' AND id_value = ?",
+                    (row["paper_id"], val),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO paper_identifiers (paper_id, id_type, id_value, source) VALUES (?, 'pmcid', ?, ?)",
+                    (row["paper_id"], norm, row["source"]),
+                )
+                updated += 1
+        if updated:
+            conn.commit()
+        return updated
+
     def upsert_fulltext(self, rec: FullTextRecord) -> None:
         conn = self.connect()
         conn.execute(

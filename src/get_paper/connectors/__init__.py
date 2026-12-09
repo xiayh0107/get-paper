@@ -10,10 +10,11 @@ from get_paper.connectors.elsevier import (
     ElsevierConnector,
     FullTextFetchResult,
 )
-from get_paper.connectors.fulltext import EuropePMCConnector
+from get_paper.connectors.fulltext import EuropePMCConnector, NCBIPMCConnector
 from get_paper.connectors.openalex import (
     OpenAlexConnector,
     normalize_doi,
+    normalize_pmcid,
     reconstruct_abstract,
     strip_openalex_prefix,
 )
@@ -26,6 +27,7 @@ __all__ = [
     "ElsevierConnector",
     "EuropePMCConnector",
     "FullTextFetchResult",
+    "NCBIPMCConnector",
     "OpenAlexConnector",
     "PUBMED_BASE_URL",
     "PubMedConnector",
@@ -37,6 +39,7 @@ __all__ = [
     "WileyTDMConnector",
     "evaluate_entitlement",
     "normalize_doi",
+    "normalize_pmcid",
     "normalize_pmid",
     "reconstruct_abstract",
     "strip_openalex_prefix",
