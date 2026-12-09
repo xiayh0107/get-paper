@@ -3,19 +3,20 @@ name: get-paper
 description: >-
   Manage reproducible, auditable academic literature reviews as code and verify biomedical
   citations end-to-end using the `get-paper` CLI backed by OpenAlex, PubMed (NCBI E-utilities),
-  institutional TDM full-text APIs, SQLite, and Git. Use when the user asks to search academic or
-  biomedical literature (OpenAlex or PubMed MeSH/PICO), look up PMIDs, build or maintain a
-  literature review repository, prioritize a reading queue, fetch compliant full texts, extract a
-  structured review matrix and claims with provenance, expand a local citation graph, audit a
-  bibliography for fabricated or mismatched references, verify whether factual/numerical claims are
-  supported by cited abstracts/full texts, or run weekly literature monitoring.
+  NCBI PMC full-text JATS XML, institutional TDM full-text APIs, SQLite, and Git. Use when the user
+  asks to search academic or biomedical literature (OpenAlex or PubMed MeSH/PICO), look up PMIDs,
+  build or maintain a literature review repository, backfill missing abstracts, prioritize a reading
+  queue, fetch compliant full texts (APIs + user's configured browser such as Microsoft Edge),
+  extract a structured review matrix and claims with provenance, expand a local citation graph,
+  audit a bibliography for fabricated or mismatched references, verify whether factual/numerical
+  claims are supported by cited abstracts/full texts, or run weekly literature monitoring.
 ---
 
 # get-paper — Literature as Code Operator Skill
 
-Use the deterministic `get-paper` CLI (alias: `litp`) to run all external API calls, deduplication,
-SQLite persistence, schema validation, and file exports. Never scrape scholarly sites directly or
-hand-edit `data/papers.sqlite`.
+Use the deterministic `get-paper` CLI (alias: `litp`) to run all external API calls, abstract
+backfill, deduplication, SQLite persistence, schema validation, and file exports. Never scrape
+scholarly sites directly or hand-edit `data/papers.sqlite`.
 
 ## Preflight
 
@@ -27,19 +28,18 @@ hand-edit `data/papers.sqlite`.
    ```bash
    uv tool install get-paper
    ```
-2. Recommend configuring OpenAlex credentials/email in the private XDG user config
-   (`~/.config/get-paper/config.toml`, `chmod 600` — outside Git and `~/.zshrc`):
+2. Check configured credentials and browser preference in `~/.config/get-paper/config.toml`
+   (`chmod 600` — outside Git and `~/.zshrc`):
    ```bash
    get-paper config init
    get-paper config show --json
    ```
-   Instruct the user to fill `mailto` / `api_key` (and optional `[ncbi]` for 10 req/s PubMed
-   E-utilities, or `[elsevier]`, `[wiley]`, `[springer]` credentials for institutional TDM / OA
-   JATS access) in `~/.config/get-paper/config.toml` directly (or via
-   `get-paper config set openalex.mailto "<email>"` / `get-paper config set openalex.api_key` /
-   `get-paper config set ncbi.api_key` / `get-paper config set elsevier.api_key` /
-   `get-paper config set wiley.tdm_token` / `get-paper config set springer.api_key`).
-   Never pass `--reveal` to `get-paper config show` or write plaintext API keys into `literature.yml`.
+   Instruct the user to configure `openalex.mailto` / `openalex.api_key`, `[ncbi]` (`api_key` for
+   9–10 req/s PubMed & NCBI PMC full-text JATS XML), optional publisher keys (`[elsevier]`,
+   `[wiley]`, `[springer]`), and `[browser]` (`mode`, `app`, `downloads_dir` — e.g.
+   `get-paper config set browser.app "Microsoft Edge"` and
+   `get-paper config set browser.mode agent`). Never pass `--reveal` to `get-paper config show` or
+   write plaintext API keys into `literature.yml`.
 3. Always pass `--json` when invoking commands programmatically so you parse structured outputs
    and warnings cleanly.
 
@@ -60,53 +60,89 @@ hand-edit `data/papers.sqlite`.
    - If `total_remote_hits` is far larger than `sync.max_new_records_per_run` (default `200`), refine
      the query with tighter terms or date/type filters before writing `literature.yml`.
    - For OpenAlex search and filter rules, read [references/openalex-query-guide.md](./references/openalex-query-guide.md).
-   - For biomedical / clinical PubMed queries (MeSH `[MeSH Terms]`, `[tiab]`, `[pt]`, PICO templates),
-     probe with `--source pubmed` and consult [references/pubmed-query-syntax.md](./references/pubmed-query-syntax.md),
+   - **Biomedical / Bioinformatics / Clinical Default**: Always also probe PubMed with
+     `--source pubmed` and enable `sources.pubmed.enabled: true` in `literature.yml` so OpenAlex +
+     PubMed cross-source sync captures PubMed abstracts, PMIDs, and PMCIDs on the first pass.
+     Consult [references/pubmed-query-syntax.md](./references/pubmed-query-syntax.md),
      [references/pubmed-query-recipes.md](./references/pubmed-query-recipes.md), and
      [references/pubmed-api-reference.md](./references/pubmed-api-reference.md):
      ```bash
      get-paper search '"metformin"[MeSH Terms] AND "randomized controlled trial"[pt]' --source pubmed --since 2020 --dry-run --json
      ```
-     Enable `sources.pubmed.enabled: true` in `literature.yml` to cross-source sync PubMed alongside
-     OpenAlex through the same 5-tier deduplicator.
 
-### 2. Execute — Deterministic Sync, Queue & Citation Graph
-1. Synchronize OpenAlex metadata, deduplicate, and export `bibtex/references.bib`,
+### 2. Execute — Deterministic Sync, Abstract Enrich, Queue, Full-Text & Graph
+1. Synchronize OpenAlex (and PubMed when enabled), deduplicate, and export `bibtex/references.bib`,
    `outputs/changes.md`, and `runs/*.json`:
    ```bash
    get-paper sync --project-dir <dir> --json
    ```
-2. Generate the tiered reading queue (`must_read` / `skim` / `check_entitlement` / `skip`):
+2. **Mandatory Abstract & Identifier Enrichment** (do NOT skip when `missing_abstracts > 0` or
+   after `graph` expansion!): OpenAlex frequently omits abstracts for Nature, Springer, and
+   Elsevier papers, which causes high-value papers to be demoted into `check_entitlement`. Backfill
+   missing abstracts and normalize/discover PMID/PMCID identifiers via official compliant APIs
+   (PubMed batch `efetch`, PubMed DOI lookup, bioRxiv/medRxiv, Crossref, Europe PMC, Semantic
+   Scholar) and automatically re-rank the queue:
+   ```bash
+   get-paper enrich --project-dir <dir> --fill-ids --requeue --json
+   ```
+3. Generate or inspect the tiered reading queue (`must_read` / `skim` / `check_entitlement` / `skip`):
    ```bash
    get-paper queue --project-dir <dir> --top 30 --json
    ```
-3. (Optional) Retrieve compliant full text for top queued papers via local `pdfs/`, Europe PMC JATS
-   XML, institutional Elsevier / Wiley / Springer Nature TDM APIs (requires
-   `allow_full_text_mining: entitlement_required` in `literature.yml`), and OpenAlex OA URLs:
+4. Retrieve compliant full text for top queued papers. `get-paper fetch` automatically executes
+   channels in priority order: **local PDFs** (`pdfs/` + `browser.downloads_dir`, zero-rename
+   page-1 header & DOI matching) → official **NCBI PMC E-utilities (`db=pmc` JATS XML)** (fast,
+   reliable, covers both OA and NIHMS author manuscripts) → Europe PMC JATS XML → institutional
+   Elsevier / Wiley TDM / Springer Nature APIs (requires `allow_full_text_mining: entitlement_required`
+   in `literature.yml`) → OpenAlex OA URLs (following `<meta name="citation_pdf_url">` when present):
    ```bash
    get-paper fetch --project-dir <dir> --tier must_read --json
    ```
-   Any remaining non-entitled papers are written to `outputs/entitlement_gaps.md`. Inspect gaps and
-   the user's preferred browser channel (`agent` / `opencli` / `system` / `zotero`) via:
+5. **Resolve Remaining Entitlement / 403 Gaps Using the User's Configured Browser (e.g. Microsoft Edge)**:
+   Inspect remaining gaps AND the deterministic `browser.dispatch` strategy:
    ```bash
    get-paper gaps list --project-dir <dir> --tier must_read --json
    ```
-   Follow [references/browser-entitlement-guide.md](./references/browser-entitlement-guide.md) to
-   resolve those few `must_read` gaps via the user's chosen browser (e.g., built-in Browser Agent,
-   `opencli-browser`, `get-paper gaps open --project-dir <dir> --browser "Google Chrome" --limit 5`,
-   or Zotero), then auto-ingest downloaded PDFs with **zero manual renaming** (matches by filename
-   stem or page 1–2 DOI/title):
-   ```bash
-   get-paper fetch --project-dir <dir> --source local_pdf --pdfs-dir ~/Downloads --tier all --json
-   ```
-   *(Pass `--recursive` when scanning nested trees such as `~/Zotero/storage`.)*
-4. Expand a bounded seed-based local citation graph (optional, recommended after confirming seeds):
+   - **Preprint Dedup Check First**: Before opening bioRxiv/arXiv preprints from `gaps list`, check
+     `get-paper dedup list --project-dir <dir> --json` — the published journal version may already
+     be fetched via `ncbi_pmc` or publisher TDM.
+   - **Honor the User's Configured Browser (`browser.resolved_app`, e.g., `Microsoft Edge`)**:
+     Follow [references/browser-entitlement-guide.md](./references/browser-entitlement-guide.md)
+     strictly:
+     - **NEVER silently substitute an isolated cookie-less host webview when `browser.app` is set
+       to a desktop browser like `Microsoft Edge` or `Google Chrome`** — isolated webviews lack
+       institutional CARSI/Shibboleth/EZProxy cookies and trigger Cloudflare Turnstile on OUP /
+       bioRxiv!
+     - When `browser.dispatch.strategy == "opencli_in_configured_browser"`, first run
+       `opencli doctor` and drive the user's running **Microsoft Edge** (or configured Chromium
+       browser) sequentially via `opencli browser get-paper open "<url>"` (always passing a session
+       name!) so existing institutional cookies are reused.
+     - If `opencli` is disconnected or returns `attach_failed` (e.g. another Edge extension
+       injecting `chrome-extension://`), **automatically fall back to opening the exact gap tabs
+       directly in the user's configured browser** (capped at 5 tabs per batch):
+       ```bash
+       get-paper gaps open --project-dir <dir> --browser "Microsoft Edge" --limit 5 --json
+       ```
+     - **Never bypass** paywalls, institutional SSO logins, or Cloudflare/CAPTCHA challenges — pause
+       and let the user authenticate or click Download PDF directly in Edge.
+     - **Campus IP / Proxy Diagnostic**: If Elsevier (`403 AUTHENTICATION_ERROR`), Wiley non-OA
+       (`403`), and Nature (*"Access through your institution"*) all deny automatic IP access,
+       inform the user their outbound IP is off-campus or proxied (suggest proxy bypass/direct rules
+       for publisher domains on campus, or CARSI login in Edge).
+   - Once legitimately downloaded PDFs land in `~/Downloads` (or `<project-dir>/pdfs/`), auto-ingest
+     them with **zero manual renaming** (matches filename stem or page-1 DOI/title):
+     ```bash
+     get-paper fetch --project-dir <dir> --source local_pdf --pdfs-dir ~/Downloads --tier all --json
+     ```
+     *(Pass `--recursive` when scanning nested trees such as `~/Zotero/storage`.)*
+6. Expand a bounded seed-based local citation graph (optional, recommended after confirming seeds):
    ```bash
    get-paper graph --project-dir <dir> --seed <doi-or-citekey> --depth 2 --max-nodes 500 --json
    ```
-   After `graph`, re-run `get-paper queue --project-dir <dir> --json` so high in-degree foundational
-   papers receive a graph bonus in the reading queue.
-5. For recurring monitoring cycles:
+   After `graph`, **always** run `get-paper enrich --project-dir <dir> --requeue --json` (because
+   OpenAlex graph neighbors frequently lack abstracts!) so foundational papers receive both full
+   abstracts and graph in-degree bonuses in the reading queue.
+7. For recurring monitoring cycles:
    ```bash
    get-paper watch --project-dir <dir> --weekly --json
    ```
@@ -186,14 +222,15 @@ Explicitly report to the researcher (see [references/calibration-checklist.md](.
 
 | Action | Command |
 | :--- | :--- |
-| Manage user credentials | `get-paper config init` / `get-paper config show --json` / `get-paper config path` |
+| Manage user credentials & browser | `get-paper config init` / `get-paper config show --json` / `get-paper config path` |
 | Initialize workspace | `get-paper init <dir> --project <name> --question "<q>" --query "<q>" --json` |
 | Probe OpenAlex / PubMed query | `get-paper search "<query>" --since 2020 --dry-run --json` / `--source pubmed` |
 | Lookup & verify PMIDs | `get-paper lookup <pmid> --format bibtex` / `get-paper lookup <pmid> --json` |
 | Sync & deduplicate | `get-paper sync --project-dir <dir> --json` |
+| Backfill missing abstracts & IDs | `get-paper enrich --project-dir <dir> --fill-ids --requeue --json` |
 | Generate reading queue | `get-paper queue --project-dir <dir> --top 30 --json` |
 | Fetch compliant full texts | `get-paper fetch --project-dir <dir> --tier must_read --json` |
-| List/open entitlement gaps | `get-paper gaps list --project-dir <dir> --json` / `get-paper gaps open --project-dir <dir> --limit 5` |
+| List/open entitlement gaps | `get-paper gaps list --project-dir <dir> --json` / `get-paper gaps open --project-dir <dir> --browser "Microsoft Edge" --limit 5` |
 | Auto-ingest downloaded PDFs | `get-paper fetch --project-dir <dir> --source local_pdf --pdfs-dir ~/Downloads --recursive --json` |
 | Prepare extraction batch | `get-paper extract prepare --project-dir <dir> --tier must_read --batch-size 10 --include-full-text --json` |
 | Validate & save extractions | `get-paper extract apply --project-dir <dir> --input <file> --model <id> --json` |

@@ -1,62 +1,105 @@
-# Two-Layer Decoupled Browser Entitlement Guide
+# Two-Layer Decoupled Browser Entitlement Guide (Configured-Browser-First)
 
-Use this reference when `get-paper fetch` finishes its compliant API pass (OpenAlex OA, Europe PMC,
-Elsevier ScienceDirect, Wiley TDM, Springer Nature) and a small set of high-priority `must_read`
-papers remains in `outputs/entitlement_gaps.md` (typically publishers without personal TDM REST
-APIs such as Oxford Academic, AAAS, ACS, or non-OA Nature journals where the user holds legitimate
-institutional browser access).
+Use this reference **only after** Layer 1 (`get-paper enrich` + `get-paper fetch`) has finished its
+compliant API pass (`local_pdf` → official **NCBI PMC E-utilities `db=pmc`** → Europe PMC →
+Elsevier ScienceDirect / Wiley TDM / Springer Nature → OpenAlex OA) and a small set of
+high-priority `must_read` papers remains in `outputs/entitlement_gaps.md` (typically non-OA Nature
+journals without TDM metric, publisher-restricted Oxford Academic / PNAS / ACS articles, or
+Cloudflare-gated bioRxiv preprints).
 
 ## Architecture: Two-Layer Decoupling
 
-- **Layer 1 — Deterministic CLI (`get-paper`)**: Owns metadata sync, ranking, compliant API full-text
-  retrieval, SQLite persistence, and **content-aware local PDF ingestion** (`LocalPDFIndex` matches
-  arbitrary downloaded PDF filenames automatically via first-2-page DOI or title — no manual
+- **Layer 1 — Deterministic CLI (`get-paper`)**: Owns metadata sync, abstract backfill (`enrich`),
+  ranking, compliant API full-text retrieval, SQLite persistence, and **content-aware local PDF
+  ingestion** (`LocalPDFIndex` matches arbitrary downloaded PDF filenames automatically via
+  publisher DOI suffix stem or page-1 header DOI/title with conflicting-DOI protection — zero manual
   renaming required).
-- **Layer 2 — Selectable Browser Channel (Human-in-the-Loop)**: Used **strictly** for the small
-  remainder of `must_read` entitlement gaps (typically 3–10 papers), respecting the user's chosen
-  browser and institutional license terms.
+- **Layer 2 — Configured User Browser (Edge / Chrome / Arc / Safari / Zotero)**: Used **strictly**
+  for the small remainder of curated `must_read` entitlement gaps (typically 2–6 papers), preserving
+  the user's existing institutional CARSI / Shibboleth / EZProxy cookies and trusted browser profile.
 
-## Step 1: Inspect Gaps & User Browser Preference
+## Step 0: Preprint Deduplication Check Before Opening Tabs
+
+Before opening a bioRxiv / medRxiv / arXiv preprint listed in `gaps list`, check:
+
+```bash
+get-paper dedup list --project-dir <dir> --json
+```
+
+Often the published peer-reviewed journal version (e.g., *Advanced Science*, *Bioinformatics*,
+*Nature Methods*) is **already fetched** via `ncbi_pmc` or publisher TDM, so you can skip
+downloading the preprint manually.
+
+## Step 1: Inspect Gaps & Deterministic Browser Dispatch
 
 ```bash
 get-paper gaps list --project-dir <dir> --tier must_read --json
 ```
 
-Read `browser.mode`, `browser.app`, and `browser.downloads_dir` from the JSON output. If the user
-has not yet configured a preferred channel, ask which browser channel they want to use and let them
-save it once via:
+Read `browser.mode`, `browser.resolved_app`, `browser.downloads_dir`, `browser.opencli_available`,
+and `browser.dispatch` from the JSON output.
+
+If the user has not yet saved a preferred browser, configure it once (never hardcode it in project
+YAML):
 
 ```bash
-get-paper config set browser.mode agent          # agent | opencli | system | zotero
-get-paper config set browser.app "Google Chrome" # or Arc, Safari, Firefox, Microsoft Edge, Brave Browser
+get-paper config set browser.mode agent             # agent | opencli | system | zotero
+get-paper config set browser.app "Microsoft Edge"   # or Google Chrome, Arc, Safari, Firefox, Brave Browser
 get-paper config set browser.downloads_dir "~/Downloads"
 ```
 
-## Step 2: Selectable Browser Channels
+## Step 2: Automatic Configured-Browser-First Dispatch Rules
 
-| `browser.mode` | When to Choose | Workflow |
-| :--- | :--- | :--- |
-| **`agent`** *(default)* | On campus network / VPN where institutional IP auto-authenticates, or when visible browser hand-off is preferred | Invoke the host's built-in visible **Browser Subagent** sequentially for at most 5–8 gap DOIs from `gaps list`. Click the publisher's legitimate PDF download link. **Immediately pause and hand off to the user** if institutional SSO (CARSI / Shibboleth / EZProxy) or any anti-bot / CAPTCHA check appears. |
-| **`opencli`** | Off-campus when the user already has active CARSI / EZProxy cookies in their daily Chrome browser | Use `opencli-browser` sequentially (one tab at a time, low frequency) for the few gap DOIs to download legitimately entitled PDFs into `downloads_dir`, pausing for user completion on any login or anti-bot screen. |
-| **`system`** | User prefers clicking download in their own chosen browser (Chrome, Arc, Safari, Firefox, Edge, Brave) | Run `get-paper gaps open --project-dir <dir> --browser "<app>" --limit 5` to open the gap DOIs in the chosen desktop browser. The user clicks Download PDF into `~/Downloads` or `pdfs/`. |
-| **`zotero`** | User manages PDFs via Zotero institutional proxy / Zotero Connector | Import `bibtex/references.bib` into Zotero (or save via Zotero Connector), then ingest recursively from `~/Zotero/storage`. |
+### Critical Rule: NEVER Override an Explicitly Configured Desktop Browser with an Isolated Webview
+
+When `browser.resolved_app` is set (for example, **`Microsoft Edge`** or **`Google Chrome`**):
+- **Do NOT silently launch a fresh, isolated host `browser` subagent webview!** Isolated webviews
+  lack the user's institutional CARSI / library proxy cookies (so Nature/ScienceDirect/Wiley show
+  paywalls) and frequently trigger Cloudflare Turnstile on Oxford Academic and bioRxiv.
+- **Always target the user's configured browser (`browser.resolved_app`, e.g., Microsoft Edge)**
+  using the automatic cascade below:
+
+### Dispatch Cascade
+
+| `browser.dispatch.strategy` | Exact Execution Sequence |
+| :--- | :--- |
+| **`opencli_in_configured_browser`** *(automatic default when `browser.mode=agent` or `opencli` AND `browser.app` is Edge/Chrome/Brave/Arc AND `opencli` is installed)* | 1. Run `opencli doctor` to verify the OpenCLI Browser Bridge extension is connected to the user's running browser (e.g. Microsoft Edge).<br>2. If connected, drive **one paper at a time** using the `opencli v1.8+` `<session>` syntax:<br>   `opencli browser get-paper open "<url>"`<br>   `opencli browser get-paper wait time 3 && opencli browser get-paper state`<br>   Click the legitimate **Download PDF** element `[N]` if institutional access is active (`opencli browser get-paper click <N>` + `wait download`), then release with `opencli browser get-paper close`.<br>3. **Automatic Edge Extension-Conflict Fallback**: If `opencli` is not connected **OR** returns `attach_failed: Cannot access a chrome-extension:// URL of different extension` (a common Chromium `chrome.debugger` conflict caused by password managers or tab-suspender extensions in Edge), **immediately fall back to `system_browser_open` in the SAME configured browser (`Microsoft Edge`)** — never switch to an isolated cookie-less webview! Briefly tell the user which extension conflict occurred if they want hands-free clicks later. |
+| **`system_browser_open`** *(automatic fallback for Edge/Chrome, or primary for Safari/Firefox/`browser.mode=system`)* | Run `browser.open_command` from `gaps list --json` (capped at ≤5 tabs):<br>`get-paper gaps open --project-dir <dir> --browser "Microsoft Edge" --paper <ck1> --paper <ck2>`<br>This launches the exact DOI tabs directly inside the user's running **Microsoft Edge** (inheriting all existing CARSI/library cookies and zero Cloudflare friction). Ask the user to click **Download PDF** (saving into `~/Downloads`), then immediately proceed to Step 3. |
+| **`host_browser_agent`** *(only when `browser.app` is unset/empty, or user explicitly asks for the IDE browser pane)* | Invoke the host's built-in visible Browser Subagent sequentially (≤5 papers). Immediately pause for user hand-off if institutional SSO or Cloudflare/CAPTCHA appears. |
+| **`zotero_storage`** *(when `browser.mode=zotero`)* | User saves PDFs via Zotero Connector / institutional proxy; ingest recursively from `~/Zotero/storage` in Step 3. |
 
 ## Step 3: Zero-Rename Local PDF Ingestion (Back to Layer 1)
 
-Once the user (or browser channel) has saved the legitimately entitled PDFs into `~/Downloads`,
-`<project-dir>/pdfs/`, or `~/Zotero/storage`, ingest them directly — **no file renaming needed**:
+Once the legitimately entitled PDFs are saved into `~/Downloads`, `<project-dir>/pdfs/`, or
+`~/Zotero/storage`, ingest them directly — **no manual file renaming needed**:
 
 ```bash
-# Scan ~/Downloads (auto-matches publisher filenames like s41592-024-02525-x.pdf or page-1 DOI/title)
+# Auto-matches publisher filenames (e.g. s41596-024-01020-z.pdf) or page-1 DOI/title in ~/Downloads
 get-paper fetch --project-dir <dir> --source local_pdf --pdfs-dir ~/Downloads --tier all --json
 
 # Or scan Zotero storage recursively
 get-paper fetch --project-dir <dir> --source local_pdf --pdfs-dir ~/Zotero/storage --recursive --tier all --json
 ```
 
-`get-paper` extracts text locally (`pypdf` / `pdftotext`), writes it strictly into gitignored
-`data/fulltext/`, records `access_type = "local_user_pdf"` and the exact match method in SQLite,
-and unlocks `--include-full-text` for `get-paper extract prepare`.
+`LocalPDFIndex` matches strictly against:
+1. Filename stems (citekey, normalized DOI, publisher DOI suffix like `s41596-024-01020-z`, PMID, OpenAlex ID)
+2. Exact normalized DOI on pages 1–2 (`pdf_first_page_doi`)
+3. Page-1 header title (first ≤900 chars only, guarded against conflicting page-1 DOIs so cited papers in the body text never cause false matches)
+
+Extracted text is stored strictly in gitignored `data/fulltext/`, audited in SQLite with
+`access_type = "local_user_pdf"`, and immediately available to `get-paper extract prepare --include-full-text`
+and `get-paper review claim`.
+
+## Step 4: Campus Network & Proxy Diagnostics
+
+When multiple paywalled channels fail simultaneously in the same session, diagnose and inform the
+user directly:
+
+| Observed Signal | Root Cause | Actionable Fix for User |
+| :--- | :--- | :--- |
+| Elsevier `403 AUTHENTICATION_ERROR` + Wiley non-OA `403` + Nature *"Access through your institution"* | Current outbound IP is off-campus or routed through a VPN/proxy instead of university direct IP | On campus: add `nature.com`, `api.elsevier.com`, `api.wiley.com`, `academic.oup.com` to proxy bypass/direct rules (or set `elsevier.insttoken`). Off campus: authenticate via university CARSI / Shibboleth / library proxy inside **Microsoft Edge**. |
+| `opencli browser` returns `attach_failed: Cannot access a chrome-extension:// URL of different extension` | Another Chromium/Edge extension (e.g., 1Password, tab suspender) blocks `chrome.debugger` attachment | Automatically fall back to `get-paper gaps open --browser "Microsoft Edge"` for immediate download; optionally disable the interfering extension or update `opencli` to restore hands-free clicks. |
+| Cloudflare Turnstile (`正在进行安全验证` / `Just a moment...`) on OUP or bioRxiv | Automated or fresh browser profile flagged by bot protection | Stop automation immediately; never attempt to solve or bypass CAPTCHA/Turnstile. Open in the user's normal **Microsoft Edge** session or let the user complete verification manually. |
 
 ## Mandatory Compliance & Anti-Blocking Guardrails
 
@@ -64,7 +107,7 @@ and unlocks `--include-full-text` for `get-paper extract prepare`.
    `must_read` gaps (sequential, low frequency, max 5–10 papers per batch) to comply with university
    library license agreements and prevent campus IP blocks.
 2. **Never bypass paywalls, login gates, or CAPTCHAs / anti-bot challenges**: If Cloudflare
-   Turnstile, reCAPTCHA, or institutional SSO appears, stop automated interaction and ask the user
-   to complete it directly in the visible browser.
+   Turnstile, reCAPTCHA, or institutional SSO appears, stop automated interaction immediately and
+   hand off to the user in their browser.
 3. **Keep copyrighted PDFs & full texts out of Git**: `pdfs/` and `data/fulltext/` are `.gitignored`
    by default; never commit or redistribute raw publisher full texts.

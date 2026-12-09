@@ -45,6 +45,83 @@ MACOS_BROWSER_ALIASES: dict[str, str] = {
     "comet": "Comet",
 }
 
+CHROMIUM_BROWSERS: set[str] = {
+    "google chrome",
+    "microsoft edge",
+    "brave browser",
+    "arc",
+    "chromium",
+    "dia",
+    "comet",
+}
+
+
+def compute_browser_dispatch(
+    *,
+    mode: str,
+    resolved_app: str | None,
+    opencli_available: bool,
+) -> dict[str, Any]:
+    """Recommend deterministic Layer-2 browser execution strategy honoring user's chosen app."""
+    is_chromium = bool(resolved_app and resolved_app.lower() in CHROMIUM_BROWSERS)
+
+    if mode == "zotero":
+        return {
+            "strategy": "zotero_storage",
+            "use_host_webview": False,
+            "reason": "User configured Zotero storage; import BibTeX/PDFs into Zotero and ingest recursively.",
+        }
+    if mode == "system":
+        return {
+            "strategy": "system_browser_open",
+            "use_host_webview": False,
+            "reason": f"Open gap DOIs directly in {resolved_app or 'the system default browser'} using existing login cookies.",
+        }
+    if mode == "opencli":
+        return {
+            "strategy": "opencli_in_configured_browser"
+            if opencli_available
+            else "system_browser_open",
+            "fallback": "system_browser_open",
+            "use_host_webview": False,
+            "reason": (
+                f"Drive running {resolved_app or 'browser'} via `opencli browser` to reuse institutional cookies; "
+                f"fall back to `get-paper gaps open` in {resolved_app or 'the configured browser'} on attach/extension errors."
+            ),
+        }
+
+    # mode == "agent": NEVER override an explicitly chosen desktop browser (e.g. Microsoft Edge)
+    # with an isolated cookie-less webview that lacks institutional CARSI/library sessions!
+    if resolved_app:
+        if opencli_available and is_chromium:
+            return {
+                "strategy": "opencli_in_configured_browser",
+                "fallback": "system_browser_open",
+                "use_host_webview": False,
+                "reason": (
+                    f"User configured `{resolved_app}`: try `opencli browser` against the running "
+                    f"`{resolved_app}` session first to reuse existing CARSI/institutional cookies; "
+                    f"if `opencli` fails (e.g. attach_failed), immediately open tabs in `{resolved_app}` "
+                    "via `get-paper gaps open` instead of an isolated cookie-less webview."
+                ),
+            }
+        return {
+            "strategy": "system_browser_open",
+            "fallback": "host_browser_agent",
+            "use_host_webview": False,
+            "reason": (
+                f"User configured `{resolved_app}`: launch gap DOIs directly in `{resolved_app}` "
+                "via `get-paper gaps open` so institutional cookies and trusted browser fingerprint are preserved."
+            ),
+        }
+
+    return {
+        "strategy": "host_browser_agent",
+        "fallback": "system_browser_open",
+        "use_host_webview": True,
+        "reason": "No specific desktop browser app configured; host browser subagent may be used sequentially.",
+    }
+
 
 def resolve_browser_app_name(raw_name: str | None) -> str | None:
     if not raw_name or not raw_name.strip():
@@ -109,13 +186,22 @@ def collect_gap_items(
         if ft is not None and ft.status == "fetched":
             continue
         doi = paper.get_identifier("doi")
-        url = f"https://doi.org/{doi}" if doi else paper.oa_url
+        pmid = paper.get_identifier("pmid")
+        pmcid = paper.get_identifier("pmcid")
+        url = (
+            f"https://doi.org/{doi}"
+            if doi
+            else (f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/" if pmcid else paper.oa_url)
+        )
         ck = paper.citekey or paper.id
         items.append(
             {
                 "paper_id": paper.id,
                 "citekey": ck,
                 "doi": doi,
+                "pmid": pmid,
+                "pmcid": pmcid,
+                "oa_url": paper.oa_url,
                 "url": url,
                 "title": paper.title,
                 "year": paper.publication_year,
@@ -159,6 +245,21 @@ def gaps_list(
     with Repository.for_project(resolved_dir) as repo:
         items = collect_gap_items(repo, tier=tier, limit=limit)
 
+    resolved_app = resolve_browser_app_name(b_prefs.app)
+    opencli_available = bool(shutil.which("opencli"))
+    dispatch = compute_browser_dispatch(
+        mode=b_prefs.mode,
+        resolved_app=resolved_app,
+        opencli_available=opencli_available,
+    )
+    dl_dir = b_prefs.downloads_dir or "~/Downloads"
+    browser_flag = f' --browser "{resolved_app}"' if resolved_app else ""
+    open_command = f"get-paper gaps open --project-dir {resolved_dir}{browser_flag} --limit 5"
+    ingest_command = (
+        f"get-paper fetch --project-dir {resolved_dir} --source local_pdf "
+        f"--pdfs-dir {dl_dir} --tier all --json"
+    )
+
     payload = {
         "ok": True,
         "tier": tier,
@@ -167,9 +268,14 @@ def gaps_list(
             "mode": b_prefs.mode,
             "mode_source": b_prefs.mode_source,
             "app": b_prefs.app,
+            "resolved_app": resolved_app,
             "app_source": b_prefs.app_source,
             "downloads_dir": b_prefs.downloads_dir,
             "downloads_dir_source": b_prefs.downloads_dir_source,
+            "opencli_available": opencli_available,
+            "dispatch": dispatch,
+            "open_command": open_command,
+            "ingest_command": ingest_command,
         },
         "items": items,
     }
