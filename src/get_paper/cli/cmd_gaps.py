@@ -179,14 +179,39 @@ def open_url_in_browser(url: str, browser_app: str | None = None) -> tuple[bool,
     return bool(ok), "system default browser"
 
 
+def _paper_has_archived_pdf(
+    paper: PaperRecord,
+    ft: FullTextRecord | None,
+    project_dir: Path | None,
+) -> bool:
+    if ft is not None and ft.pdf_path:
+        p = Path(ft.pdf_path)
+        if p.is_absolute():
+            if p.is_file():
+                return True
+        elif project_dir is not None and (project_dir / p).is_file():
+            return True
+    return bool(
+        project_dir is not None
+        and paper.citekey
+        and (project_dir / "pdfs" / f"{paper.citekey}.pdf").is_file()
+    )
+
+
 def collect_gap_items(
     repo: Repository,
     *,
     tier: str = "must_read",
     paper_refs: list[str] | None = None,
     limit: int = 20,
+    project_dir: Path | None = None,
+    missing_pdf: bool = False,
 ) -> list[dict[str, Any]]:
-    """Collect papers needing browser/institutional PDF retrieval with exact DOI URLs."""
+    """Collect papers needing browser/institutional PDF retrieval with exact DOI URLs.
+
+    When `missing_pdf=True`, also includes papers whose full text was fetched via XML/HTML
+    (`ncbi_pmc`, `springer_openaccess`, etc.) but still lack an archived `.pdf` with figures.
+    """
     candidates: list[PaperRecord] = []
     if paper_refs:
         seen: set[str] = set()
@@ -208,7 +233,12 @@ def collect_gap_items(
     items: list[dict[str, Any]] = []
     for paper in candidates:
         ft: FullTextRecord | None = repo.get_fulltext(paper.id)
-        if ft is not None and ft.status == "fetched":
+        has_text = bool(ft is not None and ft.status == "fetched")
+        has_pdf = _paper_has_archived_pdf(paper, ft, project_dir)
+        if missing_pdf:
+            if has_pdf:
+                continue
+        elif has_text:
             continue
         doi = paper.get_identifier("doi")
         pmid = paper.get_identifier("pmid")
@@ -232,7 +262,13 @@ def collect_gap_items(
                 "year": paper.publication_year,
                 "source_title": paper.source_title,
                 "is_oa": paper.is_oa,
-                "fetch_status": ft.status if ft else "unattempted",
+                "has_text": has_text,
+                "has_pdf": has_pdf,
+                "fetch_status": (
+                    "text_only_no_pdf"
+                    if (has_text and not has_pdf)
+                    else (ft.status if ft else "unattempted")
+                ),
                 "entitlement_note": ft.entitlement_note if ft else "Not yet fetched.",
                 "expected_pdf": f"pdfs/{ck}.pdf",
             }
@@ -256,9 +292,14 @@ def gaps_list(
         help="Queue tier to inspect: must_read | skim | check_entitlement | all.",
     ),
     limit: int = typer.Option(20, "--limit", "-n", min=1, max=100, help="Max gap papers to list."),
+    missing_pdf: bool = typer.Option(
+        False,
+        "--missing-pdf",
+        help="Also include papers fetched as XML/text-only that still lack an archived `.pdf` with figures.",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
 ) -> None:
-    """List queued papers that still lack fetched full text, with DOI links and browser settings."""
+    """List queued papers that still lack fetched full text (or archived PDFs with --missing-pdf)."""
     resolved_dir = project_dir.resolve()
     load_project_config(resolved_dir, as_json=json_output)
 
@@ -268,7 +309,13 @@ def gaps_list(
         fail_cli(str(exc), as_json=json_output, code=EXIT_VALIDATION)
 
     with Repository.for_project(resolved_dir) as repo:
-        items = collect_gap_items(repo, tier=tier, limit=limit)
+        items = collect_gap_items(
+            repo,
+            tier=tier,
+            limit=limit,
+            project_dir=resolved_dir,
+            missing_pdf=missing_pdf,
+        )
 
     resolved_app = resolve_browser_app_name(b_prefs.app)
     opencli_available = bool(shutil.which("opencli"))
@@ -495,6 +542,11 @@ def gaps_fetch(
         max=15.0,
         help="Polite delay in seconds between consecutive browser tab requests.",
     ),
+    missing_pdf: bool = typer.Option(
+        False,
+        "--missing-pdf",
+        help="Also download original `.pdf` files (with figures) for papers that currently only have XML/text.",
+    ),
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
@@ -527,7 +579,14 @@ def gaps_fetch(
     blocked_count = 0
 
     with Repository.for_project(resolved_dir) as repo:
-        gap_items = collect_gap_items(repo, tier=tier, paper_refs=paper, limit=limit)
+        gap_items = collect_gap_items(
+            repo,
+            tier=tier,
+            paper_refs=paper,
+            limit=limit,
+            project_dir=resolved_dir,
+            missing_pdf=missing_pdf,
+        )
         for idx, it in enumerate(gap_items):
             p_rec = repo.get_paper(it["paper_id"])
             if p_rec is None:
@@ -558,40 +617,67 @@ def gaps_fetch(
             )
 
             if attempt.status == "saved" and attempt.pdf_path is not None:
-                ingest = run_fetch_pipeline(
-                    project_dir=resolved_dir,
-                    config=config,
-                    repo=repo,
-                    source="local_pdf",
-                    paper_refs=[p_rec.id],
-                    explicit_pdf=attempt.pdf_path,
-                    limit=1,
-                    force=True,
-                )
-                ingested_ok = ingest.fetched_count == 1
-                char_count = ingest.items[0].char_count if ingest.items else 0
-                if ingested_ok:
+                existing_ft = repo.get_fulltext(p_rec.id)
+                rel_pdf = str(Path("pdfs") / attempt.pdf_path.name)
+                if (
+                    existing_ft is not None
+                    and existing_ft.status == "fetched"
+                    and existing_ft.local_path
+                    and (resolved_dir / existing_ft.local_path).is_file()
+                ):
+                    # Preserve crisp JATS XML text while attaching the archival PDF with figures!
+                    repo.attach_pdf_path(p_rec.id, rel_pdf)
                     fetched_count += 1
-                results.append(
-                    {
-                        "citekey": ck,
-                        "doi": p_rec.get_identifier("doi"),
-                        "browser": resolved_app,
-                        "status": "fetched" if ingested_ok else "extract_failed",
-                        "pdf_path": str(attempt.pdf_path),
-                        "char_count": char_count,
-                        "final_url": attempt.final_url,
-                        "note": (
-                            f"Saved via {resolved_app} ({attempt.pdf_path.name}) and ingested ({char_count} chars)."
-                            if ingested_ok
-                            else (
-                                ingest.items[0].entitlement_note
-                                if ingest.items
-                                else "PDF saved but text extraction failed."
-                            )
-                        ),
-                    }
-                )
+                    results.append(
+                        {
+                            "citekey": ck,
+                            "doi": p_rec.get_identifier("doi"),
+                            "browser": resolved_app,
+                            "status": "pdf_archived",
+                            "pdf_path": str(attempt.pdf_path),
+                            "char_count": existing_ft.char_count,
+                            "final_url": attempt.final_url,
+                            "note": (
+                                f"Archived original PDF via {resolved_app} ({attempt.pdf_path.name}) "
+                                f"alongside existing {existing_ft.source} full text ({existing_ft.char_count} chars)."
+                            ),
+                        }
+                    )
+                else:
+                    ingest = run_fetch_pipeline(
+                        project_dir=resolved_dir,
+                        config=config,
+                        repo=repo,
+                        source="local_pdf",
+                        paper_refs=[p_rec.id],
+                        explicit_pdf=attempt.pdf_path,
+                        limit=1,
+                        force=True,
+                    )
+                    ingested_ok = ingest.fetched_count == 1
+                    char_count = ingest.items[0].char_count if ingest.items else 0
+                    if ingested_ok:
+                        fetched_count += 1
+                    results.append(
+                        {
+                            "citekey": ck,
+                            "doi": p_rec.get_identifier("doi"),
+                            "browser": resolved_app,
+                            "status": "fetched" if ingested_ok else "extract_failed",
+                            "pdf_path": str(attempt.pdf_path),
+                            "char_count": char_count,
+                            "final_url": attempt.final_url,
+                            "note": (
+                                f"Saved via {resolved_app} ({attempt.pdf_path.name}) and ingested ({char_count} chars)."
+                                if ingested_ok
+                                else (
+                                    ingest.items[0].entitlement_note
+                                    if ingest.items
+                                    else "PDF saved but text extraction failed."
+                                )
+                            ),
+                        }
+                    )
             else:
                 blocked_count += 1
                 results.append(

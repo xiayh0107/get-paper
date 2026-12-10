@@ -88,6 +88,11 @@ def fetch_command(
         "-f",
         help="Re-fetch papers that already have a cached full text.",
     ),
+    prefer_pdf: bool = typer.Option(
+        False,
+        "--prefer-pdf",
+        help="Prefer direct OA PDFs (preserving figures in pdfs/) before XML-only channels.",
+    ),
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
@@ -190,6 +195,7 @@ def fetch_command(
                 source=source,
                 limit=limit,
                 force=force,
+                prefer_pdf=prefer_pdf,
                 dry_run=dry_run,
             )
     finally:
@@ -237,6 +243,7 @@ def fetch_command(
                 "access_type": it.access_type,
                 "char_count": it.char_count,
                 "local_path": it.local_path,
+                "pdf_path": it.pdf_path,
                 "abstract_backfilled": it.abstract_backfilled,
                 "entitlement_note": it.entitlement_note,
             }

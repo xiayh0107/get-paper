@@ -45,6 +45,8 @@ class FullTextFetchResult:
     abstract_backfill: str | None = None
     entitlement_note: str = ""
     source_url: str | None = None
+    pdf_bytes: bytes | None = None
+    pdf_path: str | None = None
     discovered_identifiers: dict[str, str] = field(default_factory=dict)
 
 

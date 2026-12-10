@@ -257,4 +257,5 @@ class WileyTDMConnector:
                 else "Downloaded entitled institutional subscription PDF via Wiley TDM API."
             ),
             source_url=source_url,
+            pdf_bytes=resp.content,
         )

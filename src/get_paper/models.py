@@ -98,6 +98,7 @@ class FullTextRecord(BaseModel):
     access_type: str = "none"
     content_format: str = "none"
     local_path: str | None = None
+    pdf_path: str | None = None
     sha256: str | None = None
     char_count: int = 0
     entitlement_note: str = ""

@@ -19,7 +19,7 @@ from urllib.parse import quote
 import httpx
 
 from get_paper import __version__
-from get_paper.connectors.openalex import normalize_doi
+from get_paper.connectors.openalex import normalize_doi, normalize_pmcid
 from get_paper.models import PaperRecord
 
 APPLESCRIPT_CHROMIUM_BROWSERS: set[str] = {
@@ -263,6 +263,11 @@ def candidate_pdf_urls_for_paper(
             _, cr_pdfs = lookup_crossref_pdf_hints(doi)
             for cr_u in cr_pdfs:
                 _add(cr_u)
+
+    # PMC official PDF fallback when paper has a PMCID (after direct publisher PDFs)
+    pmcid = normalize_pmcid(paper.get_identifier("pmcid"))
+    if pmcid:
+        _add(f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/pdf/")
 
     # Fallback: non-PDF oa_url if nothing more specific matched
     if not urls and oa_url:

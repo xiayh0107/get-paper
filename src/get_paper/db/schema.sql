@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS paper_fulltexts (
   access_type TEXT NOT NULL DEFAULT 'none',
   content_format TEXT NOT NULL DEFAULT 'none',
   local_path TEXT,
+  pdf_path TEXT,
   sha256 TEXT,
   char_count INTEGER NOT NULL DEFAULT 0,
   entitlement_note TEXT NOT NULL DEFAULT '',

@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib.resources
 import sqlite3
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 MIGRATION_V1_TO_V2 = """
 CREATE TABLE IF NOT EXISTS paper_fulltexts (
@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS paper_fulltexts (
   access_type TEXT NOT NULL DEFAULT 'none',
   content_format TEXT NOT NULL DEFAULT 'none',
   local_path TEXT,
+  pdf_path TEXT,
   sha256 TEXT,
   char_count INTEGER NOT NULL DEFAULT 0,
   entitlement_note TEXT NOT NULL DEFAULT '',
@@ -23,6 +24,12 @@ CREATE TABLE IF NOT EXISTS paper_fulltexts (
 );
 CREATE INDEX IF NOT EXISTS idx_paper_fulltexts_status ON paper_fulltexts(status);
 """
+
+
+def _ensure_pdf_path_column(conn: sqlite3.Connection) -> None:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(paper_fulltexts)").fetchall()}
+    if "pdf_path" not in cols:
+        conn.execute("ALTER TABLE paper_fulltexts ADD COLUMN pdf_path TEXT;")
 
 
 def load_schema_sql() -> str:
@@ -40,6 +47,11 @@ def apply_migrations(conn: sqlite3.Connection) -> None:
         conn.commit()
     elif current == 1:
         conn.executescript(MIGRATION_V1_TO_V2)
+        _ensure_pdf_path_column(conn)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+        conn.commit()
+    elif current == 2:
+        _ensure_pdf_path_column(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
         conn.commit()
     elif current > SCHEMA_VERSION:

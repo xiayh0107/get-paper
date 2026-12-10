@@ -90,8 +90,9 @@ class FetchPaperItem:
     access_type: str
     char_count: int
     local_path: str | None
-    abstract_backfilled: bool
-    entitlement_note: str
+    pdf_path: str | None = None
+    abstract_backfilled: bool = False
+    entitlement_note: str = ""
 
 
 @dataclass
@@ -165,6 +166,7 @@ def run_fetch_pipeline(
     source: str = "auto",
     limit: int = 20,
     force: bool = False,
+    prefer_pdf: bool = False,
     dry_run: bool = False,
 ) -> FetchOutcome:
     """Resolve compliant full text for queued or named papers with policy & quota auditing."""
@@ -273,6 +275,7 @@ def run_fetch_pipeline(
                 and existing_ft.status == "fetched"
                 and existing_ft.local_path
                 and (project_dir / existing_ft.local_path).is_file()
+                and (not prefer_pdf or bool(existing_ft.pdf_path))
             ):
                 outcome.skipped_cached_count += 1
                 outcome.items.append(
@@ -286,6 +289,7 @@ def run_fetch_pipeline(
                         access_type=existing_ft.access_type,
                         char_count=existing_ft.char_count,
                         local_path=existing_ft.local_path,
+                        pdf_path=existing_ft.pdf_path,
                         abstract_backfilled=False,
                         entitlement_note=f"Already fetched ({existing_ft.source}); pass --force to re-fetch.",
                     )
@@ -365,6 +369,7 @@ def run_fetch_pipeline(
                 ncbi_pmc=ncbi_pmc,
                 europe_pmc=europe_pmc,
                 oa_client=oa_client,
+                prefer_pdf=prefer_pdf,
             )
 
             # Persist any newly discovered identifiers (e.g. pmid / pmcid from NCBI PubMed)
@@ -383,6 +388,7 @@ def run_fetch_pipeline(
                     outcome.abstracts_backfilled += 1
 
             local_rel: str | None = None
+            pdf_rel: str | None = None
             digest: str | None = None
             char_count = 0
 
@@ -395,6 +401,24 @@ def run_fetch_pipeline(
                 digest = hashlib.sha256(result.text.encode("utf-8")).hexdigest()
                 char_count = len(result.text)
                 outcome.fetched_count += 1
+
+                # Always archive downloaded PDF binaries (figures/tables intact!) into gitignored pdfs/
+                if result.pdf_bytes and result.pdf_bytes[:5] == b"%PDF-":
+                    proj_pdfs = project_dir / "pdfs"
+                    proj_pdfs.mkdir(parents=True, exist_ok=True)
+                    ck_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", paper.citekey or paper.id).strip("_")
+                    dest_pdf = proj_pdfs / f"{ck_slug}.pdf"
+                    if not dest_pdf.exists():
+                        dest_pdf.write_bytes(result.pdf_bytes)
+                    pdf_rel = str(Path("pdfs") / dest_pdf.name)
+                elif result.pdf_path:
+                    try:
+                        rel_candidate = (
+                            Path(result.pdf_path).resolve().relative_to(project_dir.resolve())
+                        )
+                        pdf_rel = str(rel_candidate)
+                    except ValueError:
+                        pdf_rel = str(result.pdf_path)
             elif result.status == "entitlement_denied":
                 outcome.entitlement_denied_count += 1
             elif result.status == "policy_restricted":
@@ -411,6 +435,7 @@ def run_fetch_pipeline(
                 access_type=result.access_type,
                 content_format=result.content_format,
                 local_path=local_rel,
+                pdf_path=pdf_rel,
                 sha256=digest,
                 char_count=char_count,
                 entitlement_note=result.entitlement_note,
@@ -431,6 +456,7 @@ def run_fetch_pipeline(
                     access_type=ft_rec.access_type,
                     char_count=ft_rec.char_count,
                     local_path=ft_rec.local_path,
+                    pdf_path=ft_rec.pdf_path,
                     abstract_backfilled=backfilled,
                     entitlement_note=ft_rec.entitlement_note,
                 )
@@ -479,11 +505,13 @@ def _resolve_single_paper(
     ncbi_pmc: NCBIPMCConnector | None,
     europe_pmc: EuropePMCConnector | None,
     oa_client: Any,
+    prefer_pdf: bool = False,
 ) -> FullTextFetchResult:
     """Attempt compliant retrieval channels in priority order and preserve best diagnostic status."""
     best_abstract: str | None = None
     discovered_ids: dict[str, str] = {}
     attempts: list[FullTextFetchResult] = []
+    oa_attempted_early = False
 
     # 1. Local user PDF (explicit --pdf or filename / first-page DOI+title match in pdfs/Downloads/Zotero)
     if source in ("auto", "local_pdf") or explicit_pdf is not None:
@@ -498,6 +526,32 @@ def _resolve_single_paper(
         if source == "local_pdf" or explicit_pdf is not None:
             return res_pdf
         attempts.append(res_pdf)
+
+    # 1b. When `--prefer-pdf` is requested, try direct PDF channels (Wiley TDM / OA PDF) before XML-only channels
+    wiley_attempted_early = False
+    if prefer_pdf and source == "auto":
+        doi_early = paper.get_identifier("doi")
+        if (
+            wiley is not None
+            and doi_early
+            and WileyTDMConnector.is_wiley_doi(doi_early)
+            and (policy_mode == "entitlement_required" or paper.is_oa)
+        ):
+            wiley_attempted_early = True
+            res_w_early = wiley.fetch_article_by_doi(doi_early, is_oa=paper.is_oa)
+            if res_w_early.status == "fetched" and res_w_early.pdf_bytes:
+                return res_w_early
+            attempts.append(res_w_early)
+        if (
+            paper.is_oa
+            and paper.oa_url
+            and any(tok in paper.oa_url.lower() for tok in (".pdf", "/pdf/", "/article-pdf/"))
+        ):
+            oa_attempted_early = True
+            res_oa_early = fetch_openalex_oa_url(paper, client=oa_client)
+            if res_oa_early.status == "fetched" and res_oa_early.pdf_bytes:
+                return res_oa_early
+            attempts.append(res_oa_early)
 
     # 2a. Official NCBI PMC E-utilities JATS XML (fast, reliable, covers OA + NIHMS author manuscripts)
     if source in ("auto", "ncbi_pmc") and ncbi_pmc is not None:
@@ -578,7 +632,7 @@ def _resolve_single_paper(
             attempts.append(res_els)
 
     # 3b. Wiley TDM API (institutional subscription or OA PDFs; prefix-gated in auto mode)
-    if source in ("auto", "wiley"):
+    if source in ("auto", "wiley") and not wiley_attempted_early:
         doi = paper.get_identifier("doi")
         if wiley is None:
             if source == "wiley":
@@ -678,7 +732,7 @@ def _resolve_single_paper(
                 attempts.append(res_sp)
 
     # 4. OpenAlex OA URL (PDF or clean OA HTML)
-    if source in ("auto", "oa"):
+    if source in ("auto", "oa") and not oa_attempted_early:
         res_oa = fetch_openalex_oa_url(paper, client=oa_client)
         if res_oa.status == "fetched":
             if not res_oa.abstract_backfill and best_abstract:

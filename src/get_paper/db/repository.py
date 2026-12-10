@@ -1174,14 +1174,15 @@ class Repository:
             """
             INSERT INTO paper_fulltexts (
               paper_id, status, source, access_type, content_format,
-              local_path, sha256, char_count, entitlement_note, fetched_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              local_path, pdf_path, sha256, char_count, entitlement_note, fetched_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(paper_id) DO UPDATE SET
               status = excluded.status,
               source = excluded.source,
               access_type = excluded.access_type,
               content_format = excluded.content_format,
               local_path = excluded.local_path,
+              pdf_path = COALESCE(excluded.pdf_path, paper_fulltexts.pdf_path),
               sha256 = excluded.sha256,
               char_count = excluded.char_count,
               entitlement_note = excluded.entitlement_note,
@@ -1194,6 +1195,7 @@ class Repository:
                 rec.access_type,
                 rec.content_format,
                 rec.local_path,
+                rec.pdf_path,
                 rec.sha256,
                 rec.char_count,
                 rec.entitlement_note,
@@ -1202,7 +1204,18 @@ class Repository:
         )
         conn.commit()
 
+    def attach_pdf_path(self, paper_id: str, pdf_path: str) -> bool:
+        """Attach an archived local PDF path to an existing full-text row without overwriting XML text."""
+        conn = self.connect()
+        cur = conn.execute(
+            "UPDATE paper_fulltexts SET pdf_path = ? WHERE paper_id = ?",
+            (pdf_path, paper_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
     def _row_to_fulltext(self, row: sqlite3.Row) -> FullTextRecord:
+        keys = row.keys()
         return FullTextRecord(
             paper_id=row["paper_id"],
             status=row["status"],
@@ -1210,6 +1223,7 @@ class Repository:
             access_type=row["access_type"],
             content_format=row["content_format"],
             local_path=row["local_path"],
+            pdf_path=row["pdf_path"] if "pdf_path" in keys else None,
             sha256=row["sha256"],
             char_count=row["char_count"],
             entitlement_note=row["entitlement_note"],

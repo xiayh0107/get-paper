@@ -405,6 +405,7 @@ def resolve_local_pdf(
             f"Extracted full text from user-supplied local PDF ({pdf_path.name}, matched via {match_method})."
         ),
         source_url=str(pdf_path),
+        pdf_path=str(pdf_path),
     )
 
 
@@ -980,6 +981,7 @@ def fetch_openalex_oa_url(
             text=text,
             entitlement_note="Downloaded and extracted Open Access PDF via oa_url.",
             source_url=source_url_used,
+            pdf_bytes=resp.content,
         )
 
     # Plain text or HTML OA page (skip anti-bot / paywall landing pages)

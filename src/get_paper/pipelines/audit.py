@@ -50,15 +50,30 @@ def build_audit_report(repo: Repository, config: LiteratureConfig) -> dict[str, 
     ft_by_status: dict[str, int] = {}
     ft_by_source: dict[str, int] = {}
     ft_by_access: dict[str, int] = {}
+    with_pdf_count = 0
+    project_root = repo.db_path.parent.parent if repo.db_path.parent.name == "data" else None
+    papers_by_id = {p.id: p for p in papers}
     for ft in fulltexts:
         ft_by_status[ft.status] = ft_by_status.get(ft.status, 0) + 1
         if ft.status == "fetched":
             ft_by_source[ft.source] = ft_by_source.get(ft.source, 0) + 1
             ft_by_access[ft.access_type] = ft_by_access.get(ft.access_type, 0) + 1
+            has_pdf = bool(ft.pdf_path)
+            if not has_pdf and project_root is not None:
+                p_rec = papers_by_id.get(ft.paper_id)
+                if (
+                    p_rec
+                    and p_rec.citekey
+                    and (project_root / "pdfs" / f"{p_rec.citekey}.pdf").is_file()
+                ):
+                    has_pdf = True
+            if has_pdf:
+                with_pdf_count += 1
     edges = repo.list_citation_edges()
     runs = repo.list_runs(limit=10)
     api_usage = repo.api_usage_summary()
 
+    fetched_total = ft_by_status.get("fetched", 0)
     return {
         "project": config.project,
         "config_hash": config.config_hash(),
@@ -73,7 +88,9 @@ def build_audit_report(repo: Repository, config: LiteratureConfig) -> dict[str, 
         "reading_queue": tier_counts,
         "full_text": {
             "total_attempted": len(fulltexts),
-            "fetched": ft_by_status.get("fetched", 0),
+            "fetched": fetched_total,
+            "with_pdf": with_pdf_count,
+            "text_only_without_pdf": max(0, fetched_total - with_pdf_count),
             "entitlement_denied": ft_by_status.get("entitlement_denied", 0),
             "policy_restricted": ft_by_status.get("policy_restricted", 0),
             "not_found": ft_by_status.get("not_found", 0),
