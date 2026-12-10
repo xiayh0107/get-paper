@@ -396,3 +396,118 @@ def test_compute_browser_dispatch_honors_configured_edge() -> None:
         "S0092867426010779",
         "S0092-8674(26)01077-9",
     )
+
+
+def test_parse_paper_refs_and_add_cli_dry_run(tmp_path: Path) -> None:
+    """Verify DOI/PMID extraction from messy WeChat/HTML text and `get-paper add --file --dry-run`."""
+    from get_paper.pipelines.add import classify_ref, parse_paper_refs_from_text
+
+    messy_html = (
+        r"doi:10.1038/s41586-026-11362-1.\x3c/span\x3e "
+        "https://doi.org/10.1016/j.cell.2026.08.012. "
+        "PMID: 43161474 openalex:W123456789"
+    )
+    refs = parse_paper_refs_from_text(messy_html)
+    assert "10.1038/s41586-026-11362-1" in refs
+    assert "10.1016/j.cell.2026.08.012" in refs
+    assert "pmid:43161474" in refs
+    assert "W123456789" in refs
+
+    assert classify_ref("https://doi.org/10.1126/science.adt8307") == (
+        "doi",
+        "10.1126/science.adt8307",
+    )
+    assert classify_ref("PMC13005729") == ("pmcid", "PMC13005729")
+
+    ref_file = tmp_path / "wechat.html"
+    ref_file.write_text(messy_html, encoding="utf-8")
+    (tmp_path / "literature.yml").write_text(
+        render_default_config(project="add-test", question="Test", query="test"),
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+    res = runner.invoke(
+        app, ["add", "-C", str(tmp_path), "--file", str(ref_file), "--dry-run", "--json"]
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    assert data["ok"] is True
+    assert data["metrics"]["requested"] == 4
+
+
+def test_missing_pdf_gap_selection_and_audit_pdf_counts(tmp_path: Path) -> None:
+    """XML-fetched papers without an archived PDF must appear under --missing-pdf and audit counts."""
+    from get_paper.cli.cmd_gaps import collect_gap_items
+    from get_paper.models import FullTextRecord
+    from get_paper.pipelines.audit import build_audit_report
+
+    (tmp_path / "literature.yml").write_text(
+        render_default_config(project="pdf-audit", question="Test", query="test"),
+        encoding="utf-8",
+    )
+    config = load_config(tmp_path)
+    with Repository.for_project(tmp_path) as repo:
+        p_xml = PaperRecord(
+            id="doi:10.1038/xml-only",
+            citekey="lee2026age",
+            title="XML only paper",
+            publication_year=2026,
+            identifiers=[Identifier(id_type="doi", id_value="10.1038/xml-only", source="oa")],
+        )
+        p_pdf = PaperRecord(
+            id="doi:10.1016/has-pdf",
+            citekey="xie2026single",
+            title="Has archived PDF",
+            publication_year=2026,
+            identifiers=[Identifier(id_type="doi", id_value="10.1016/has-pdf", source="oa")],
+        )
+        repo.upsert_paper(p_xml)
+        repo.upsert_paper(p_pdf)
+        (tmp_path / "pdfs").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "pdfs" / "xie2026single.pdf").write_bytes(b"%PDF-1.4\n" + b"0" * 1200)
+
+        repo.upsert_fulltext(
+            FullTextRecord(
+                paper_id=p_xml.id,
+                status="fetched",
+                source="ncbi_pmc",
+                access_type="open_access",
+                content_format="xml_parsed",
+                local_path="data/fulltext/lee2026age.txt",
+                pdf_path=None,
+                char_count=5000,
+            )
+        )
+        repo.upsert_fulltext(
+            FullTextRecord(
+                paper_id=p_pdf.id,
+                status="fetched",
+                source="local_pdf",
+                access_type="local_user_pdf",
+                content_format="pdf_text",
+                local_path="data/fulltext/xie2026single.txt",
+                pdf_path="pdfs/xie2026single.pdf",
+                char_count=8000,
+            )
+        )
+
+        # Classic gap mode: both have fetched text -> 0 gaps
+        assert collect_gap_items(repo, tier="all", project_dir=tmp_path, missing_pdf=False) == []
+
+        # --missing-pdf mode: lee2026age appears as text_only_no_pdf
+        pdf_gaps = collect_gap_items(repo, tier="all", project_dir=tmp_path, missing_pdf=True)
+        assert len(pdf_gaps) == 1
+        assert pdf_gaps[0]["citekey"] == "lee2026age"
+        assert pdf_gaps[0]["fetch_status"] == "text_only_no_pdf"
+
+        report = build_audit_report(repo, config)
+        assert report["full_text"]["fetched"] == 2
+        assert report["full_text"]["with_pdf"] == 1
+        assert report["full_text"]["text_only_without_pdf"] == 1
+
+        # Attaching PDF path brings with_pdf to 2
+        (tmp_path / "pdfs" / "lee2026age.pdf").write_bytes(b"%PDF-1.4\n" + b"0" * 1200)
+        assert repo.attach_pdf_path(p_xml.id, "pdfs/lee2026age.pdf") is True
+        report2 = build_audit_report(repo, config)
+        assert report2["full_text"]["with_pdf"] == 2
+        assert report2["full_text"]["text_only_without_pdf"] == 0

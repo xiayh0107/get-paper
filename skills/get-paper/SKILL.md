@@ -70,11 +70,18 @@ scholarly sites directly or hand-edit `data/papers.sqlite`.
      get-paper search '"metformin"[MeSH Terms] AND "randomized controlled trial"[pt]' --source pubmed --since 2020 --dry-run --json
      ```
 
-### 2. Execute — Deterministic Sync, Abstract Enrich, Queue, Full-Text & Graph
+### 2. Execute — Deterministic Sync, Add, Abstract Enrich, Queue, Full-Text & Graph
 1. Synchronize OpenAlex (and PubMed when enabled), deduplicate, and export `bibtex/references.bib`,
    `outputs/changes.md`, and `runs/*.json`:
    ```bash
    get-paper sync --project-dir <dir> --json
+   ```
+   To ingest a specific list of DOIs, PMIDs, PMCIDs, OpenAlex W-IDs, or extract references from a
+   saved article/WeChat HTML/Markdown/BibTeX file directly into the workspace (cross-source
+   resolved via OpenAlex + PubMed + Crossref):
+   ```bash
+   get-paper add 10.1038/s41586-026-11362-1 --project-dir <dir> --requeue --json
+   get-paper add --file <article-or-refs.html> --project-dir <dir> --requeue --json
    ```
 2. **Mandatory Abstract & Identifier Enrichment** (do NOT skip when `missing_abstracts > 0` or
    after `graph` expansion!): OpenAlex frequently omits abstracts for Nature, Springer, and
@@ -94,14 +101,20 @@ scholarly sites directly or hand-edit `data/papers.sqlite`.
    page-1 header & DOI matching) → official **NCBI PMC E-utilities (`db=pmc` JATS XML)** (fast,
    reliable, covers both OA and NIHMS author manuscripts) → Europe PMC JATS XML → institutional
    Elsevier / Wiley TDM / Springer Nature APIs (requires `allow_full_text_mining: entitlement_required`
-   in `literature.yml`) → OpenAlex OA URLs (following `<meta name="citation_pdf_url">` when present):
+   in `literature.yml`) → OpenAlex OA URLs (following `<meta name="citation_pdf_url">` when present).
+   Any downloaded PDF binary (from `openalex_oa` or `wiley_tdm`) is automatically archived in
+   gitignored `pdfs/<citekey>.pdf` alongside extracted text in `data/fulltext/`; pass `--prefer-pdf`
+   to try direct OA PDFs before XML-only channels:
    ```bash
-   get-paper fetch --project-dir <dir> --tier must_read --json
+   get-paper fetch --project-dir <dir> --tier must_read --prefer-pdf --json
    ```
-5. **Resolve Remaining Entitlement / 403 Gaps Using the User's Configured Browser (e.g. Microsoft Edge)**:
-   Inspect remaining gaps AND the deterministic `browser.dispatch` strategy:
+5. **Resolve Remaining Entitlement / 403 Gaps & Archival PDFs Using the User's Configured Browser (e.g. Microsoft Edge)**:
+   Inspect remaining gaps AND the deterministic `browser.dispatch` strategy (add `--missing-pdf`
+   when you also want original `.pdf` files with figures for papers that currently only have JATS
+   XML `.txt`):
    ```bash
    get-paper gaps list --project-dir <dir> --tier must_read --json
+   get-paper gaps list --project-dir <dir> --tier all --missing-pdf --json
    ```
    - **Preprint Dedup Check First**: Before opening bioRxiv/arXiv preprints from `gaps list`, check
      `get-paper dedup list --project-dir <dir> --json` — the published journal version may already
@@ -117,9 +130,12 @@ scholarly sites directly or hand-edit `data/papers.sqlite`.
        Run `get-paper gaps fetch` directly — it opens one temporary tab at a time inside the user's
        running **Microsoft Edge** (or Chrome/Brave/Arc), reuses existing institutional access,
        verifies `%PDF-` magic bytes, closes only its temporary tab, and auto-ingests extracted text
-       into SQLite with **zero manual clicking** (immune to `opencli` extension conflicts!):
+       into SQLite with **zero manual clicking** (immune to `opencli` extension conflicts!). Add
+       `--missing-pdf` to also archive full-figure `.pdf` files for XML-fetched papers while
+       preserving their clean JATS XML `.txt`:
        ```bash
        get-paper gaps fetch --project-dir <dir> --browser "Microsoft Edge" --limit 5 --json
+       get-paper gaps fetch --project-dir <dir> --browser "Microsoft Edge" --missing-pdf --tier all --limit 5 --json
        ```
      - **Interactive Fallback ONLY when `gaps fetch` reports `login_required` or `bot_check_blocked`**
        (or on non-macOS / Safari / Firefox): open those specific remaining DOIs in Edge and never
@@ -228,11 +244,12 @@ Explicitly report to the researcher (see [references/calibration-checklist.md](.
 | Initialize workspace | `get-paper init <dir> --project <name> --question "<q>" --query "<q>" --json` |
 | Probe OpenAlex / PubMed query | `get-paper search "<query>" --since 2020 --dry-run --json` / `--source pubmed` |
 | Lookup & verify PMIDs | `get-paper lookup <pmid> --format bibtex` / `get-paper lookup <pmid> --json` |
+| Add explicit DOIs/PMIDs/file | `get-paper add <doi-or-pmid> --project-dir <dir> --requeue --json` / `get-paper add --file <path> --project-dir <dir> --json` |
 | Sync & deduplicate | `get-paper sync --project-dir <dir> --json` |
 | Backfill missing abstracts & IDs | `get-paper enrich --project-dir <dir> --fill-ids --requeue --json` |
 | Generate reading queue | `get-paper queue --project-dir <dir> --top 30 --json` |
-| Fetch compliant full texts | `get-paper fetch --project-dir <dir> --tier must_read --json` |
-| List/auto-fetch/open gaps | `get-paper gaps list --project-dir <dir> --json` / `get-paper gaps fetch --project-dir <dir> --browser "Microsoft Edge" --limit 5 --json` / `get-paper gaps open --project-dir <dir> --browser "Microsoft Edge" --limit 5` |
+| Fetch compliant full texts | `get-paper fetch --project-dir <dir> --tier must_read --prefer-pdf --json` |
+| List/auto-fetch/open gaps | `get-paper gaps list --project-dir <dir> --missing-pdf --json` / `get-paper gaps fetch --project-dir <dir> --browser "Microsoft Edge" --missing-pdf --limit 5 --json` / `get-paper gaps open --project-dir <dir> --browser "Microsoft Edge" --limit 5` |
 | Auto-ingest downloaded PDFs | `get-paper fetch --project-dir <dir> --source local_pdf --pdfs-dir ~/Downloads --recursive --json` |
 | Prepare extraction batch | `get-paper extract prepare --project-dir <dir> --tier must_read --batch-size 10 --include-full-text --json` |
 | Validate & save extractions | `get-paper extract apply --project-dir <dir> --input <file> --model <id> --json` |

@@ -5,6 +5,7 @@ from __future__ import annotations
 import typer
 
 from get_paper import __version__
+from get_paper.cli.cmd_add import add_command
 from get_paper.cli.cmd_audit import audit_command, dedup_app, review_app
 from get_paper.cli.cmd_config import config_app
 from get_paper.cli.cmd_enrich import enrich_command
@@ -53,6 +54,7 @@ def root_callback(
 app.command("init")(init_command)
 app.command("search")(search_command)
 app.command("lookup")(lookup_command)
+app.command("add")(add_command)
 app.command("sync")(sync_command)
 app.command("enrich")(enrich_command)
 app.command("queue")(queue_command)
