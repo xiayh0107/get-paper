@@ -14,7 +14,11 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
+import httpx
+
+from get_paper import __version__
 from get_paper.connectors.openalex import normalize_doi
 from get_paper.models import PaperRecord
 
@@ -118,7 +122,80 @@ def supports_native_browser_save(browser_app: str | None) -> bool:
     return browser_app.strip().lower() in APPLESCRIPT_CHROMIUM_BROWSERS
 
 
-def candidate_pdf_urls_for_paper(paper: PaperRecord) -> list[str]:
+CELL_PRESS_DOI_TOKENS: tuple[str, ...] = (
+    "10.1016/j.cell.",
+    "10.1016/j.neuron.",
+    "10.1016/j.immuni.",
+    "10.1016/j.molcel.",
+    "10.1016/j.celrep.",
+    "10.1016/j.cels.",
+    "10.1016/j.crmeth.",
+    "10.1016/j.stem.",
+    "10.1016/j.ccell.",
+    "10.1016/j.cmet.",
+    "10.1016/j.chom.",
+    "10.1016/j.devcel.",
+    "10.1016/j.xgen.",
+    "10.1016/j.cub.",
+    "10.1016/j.ajhg.",
+    "10.1016/j.chem.",
+    "10.1016/j.medj.",
+    "10.1016/j.isci.",
+    "10.1016/j.patter.",
+)
+
+
+def format_elsevier_pii(raw_pii: str) -> tuple[str, str]:
+    """Return `(compact_pii, hyphenated_pii)` e.g. `('S0092867426010779', 'S0092-8674(26)01077-9')`."""
+    compact = re.sub(r"[^A-Za-z0-9]", "", raw_pii).upper()
+    m = re.fullmatch(r"([SB])(\d{4})(\d{3}[0-9X])(\d{2})(\d{5})([0-9X])", compact)
+    if m:
+        hyphenated = f"{m.group(1)}{m.group(2)}-{m.group(3)}({m.group(4)}){m.group(5)}-{m.group(6)}"
+        return compact, hyphenated
+    return compact, raw_pii.strip()
+
+
+def lookup_crossref_pdf_hints(doi: str) -> tuple[str | None, list[str]]:
+    """Query official Crossref Works API for Elsevier/Cell PII (`alternative-id`) and PDF links."""
+    norm = normalize_doi(doi)
+    if not norm:
+        return None, []
+    try:
+        with httpx.Client(
+            headers={"User-Agent": f"get-paper/{__version__}"},
+            timeout=10.0,
+            follow_redirects=True,
+        ) as client:
+            resp = client.get(f"https://api.crossref.org/works/{quote(norm, safe='/')}")
+            if resp.status_code != 200:
+                return None, []
+            msg = resp.json().get("message") or {}
+    except Exception:
+        return None, []
+
+    pii: str | None = None
+    for alt in msg.get("alternative-id") or []:
+        s = str(alt).strip()
+        if re.fullmatch(r"[SB][0-9A-Za-z\-()]{14,22}", s):
+            pii = s
+            break
+
+    pdf_links: list[str] = []
+    for link in msg.get("link") or []:
+        url = str(link.get("URL") or "").strip()
+        ctype = str(link.get("content-type") or "").lower()
+        if url.startswith(("http://", "https://")) and (
+            "pdf" in ctype or url.lower().endswith(".pdf") or "/doi/pdf/" in url.lower()
+        ):
+            pdf_links.append(url)
+    return pii, pdf_links
+
+
+def candidate_pdf_urls_for_paper(
+    paper: PaperRecord,
+    *,
+    allow_crossref_lookup: bool = False,
+) -> list[str]:
     """Build deterministic official publisher PDF URLs (no scraping or paywall bypass)."""
     urls: list[str] = []
 
@@ -130,7 +207,7 @@ def candidate_pdf_urls_for_paper(paper: PaperRecord) -> list[str]:
     oa_url = (paper.oa_url or "").strip()
     if oa_url and any(
         tok in oa_url.lower()
-        for tok in (".pdf", "/pdf/", "/article-pdf/", "/pdfdirect/", "type=printable")
+        for tok in (".pdf", "/pdf/", "/article-pdf/", "/pdfdirect/", "type=printable", "showpdf")
     ):
         _add(oa_url)
 
@@ -141,6 +218,8 @@ def candidate_pdf_urls_for_paper(paper: PaperRecord) -> list[str]:
             _add(f"https://www.nature.com/articles/{suffix}.pdf")
         elif doi.startswith(("10.1007/", "10.1186/")):
             _add(f"https://link.springer.com/content/pdf/{doi}.pdf")
+        elif doi.startswith("10.1126/"):
+            _add(f"https://www.science.org/doi/pdf/{doi}")
         elif doi.startswith("10.64898/"):
             _add(f"https://www.biorxiv.org/content/{doi}v1.full.pdf")
         elif doi.startswith("10.1101/"):
@@ -157,12 +236,33 @@ def candidate_pdf_urls_for_paper(paper: PaperRecord) -> list[str]:
             _add(f"https://www.pnas.org/doi/pdf/{doi}")
         elif doi.startswith("10.1371/"):
             _add(f"https://journals.plos.org/plosone/article/file?id={doi}&type=printable")
-        elif doi.startswith("10.1016/") and oa_url:
-            m_pii = re.search(r"/pii/([A-Z0-9()\-]+)", oa_url, flags=re.IGNORECASE)
-            if m_pii:
-                _add(
-                    f"https://www.sciencedirect.com/science/article/pii/{m_pii.group(1)}/pdfft?isDTMRedir=true&download=true"
+        elif doi.startswith("10.1016/"):
+            pii_raw: str | None = None
+            if oa_url:
+                m_pii = re.search(
+                    r"(?:/pii/|/pdf/|/article/|pii=)([SB][0-9A-Za-z\-()]{14,22})",
+                    oa_url,
+                    flags=re.IGNORECASE,
                 )
+                if m_pii:
+                    pii_raw = m_pii.group(1)
+            if not pii_raw and allow_crossref_lookup:
+                pii_raw, cr_pdfs = lookup_crossref_pdf_hints(doi)
+                for cr_u in cr_pdfs:
+                    _add(cr_u)
+            if pii_raw:
+                compact_pii, hyph_pii = format_elsevier_pii(pii_raw)
+                if doi.startswith("10.1016/j.cell."):
+                    _add(f"https://www.cell.com/cell/pdf/{hyph_pii}.pdf")
+                if any(doi.startswith(pref) for pref in CELL_PRESS_DOI_TOKENS):
+                    _add(f"https://www.cell.com/action/showPdf?pii={hyph_pii}")
+                _add(
+                    f"https://www.sciencedirect.com/science/article/pii/{compact_pii}/pdfft?isDTMRedir=true&download=true"
+                )
+        elif not urls and allow_crossref_lookup:
+            _, cr_pdfs = lookup_crossref_pdf_hints(doi)
+            for cr_u in cr_pdfs:
+                _add(cr_u)
 
     # Fallback: non-PDF oa_url if nothing more specific matched
     if not urls and oa_url:
@@ -220,7 +320,7 @@ def save_pdf_via_macos_browser(
             ),
         )
 
-    candidates = candidate_pdf_urls_for_paper(paper)
+    candidates = candidate_pdf_urls_for_paper(paper, allow_crossref_lookup=True)
     if not candidates:
         return BrowserPDFAttempt(
             status="failed",

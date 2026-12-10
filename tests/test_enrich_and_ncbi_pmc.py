@@ -381,3 +381,18 @@ def test_compute_browser_dispatch_honors_configured_edge() -> None:
     assert candidate_pdf_urls_for_paper(biorxiv_p) == [
         "https://www.biorxiv.org/content/10.64898/2026.09.06.749570v1.full.pdf"
     ]
+
+    from get_paper.connectors.browser_fetch import format_elsevier_pii
+
+    science_p = PaperRecord(
+        id="doi:10.1126/science.adt8307",
+        title="Hippocampus aging",
+        identifiers=[Identifier(id_type="doi", id_value="10.1126/science.adt8307", source="oa")],
+    )
+    assert candidate_pdf_urls_for_paper(science_p) == [
+        "https://www.science.org/doi/pdf/10.1126/science.adt8307"
+    ]
+    assert format_elsevier_pii("S0092867426010779") == (
+        "S0092867426010779",
+        "S0092-8674(26)01077-9",
+    )
