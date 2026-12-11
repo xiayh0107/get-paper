@@ -1247,3 +1247,94 @@ class Repository:
         else:
             rows = conn.execute("SELECT * FROM paper_fulltexts ORDER BY fetched_at DESC").fetchall()
         return [self._row_to_fulltext(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Verification queue (human-verification hand-off & auto-resume)
+    # ------------------------------------------------------------------
+
+    def enqueue_verification(
+        self,
+        *,
+        paper_id: str,
+        citekey: str,
+        doi: str | None,
+        attempted_url: str | None,
+        candidate_urls: list[str],
+        reason: str,
+        status: str = "pending",
+    ) -> None:
+        """Record (or refresh) a paper that is blocked by a verification wall."""
+        conn = self.connect()
+        now = utc_now_iso()
+        conn.execute(
+            """
+            INSERT INTO verification_queue (
+              paper_id, citekey, doi, attempted_url, candidate_urls_json,
+              status, reason, attempts, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            ON CONFLICT(paper_id, attempted_url) DO UPDATE SET
+              status = excluded.status,
+              reason = excluded.reason,
+              candidate_urls_json = excluded.candidate_urls_json,
+              attempts = verification_queue.attempts + 1,
+              updated_at = excluded.updated_at
+            """,
+            (
+                paper_id,
+                citekey,
+                doi,
+                attempted_url,
+                json.dumps(candidate_urls),
+                status,
+                reason,
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+
+    def list_verification_queue(self, status: str | None = "pending") -> list[dict[str, Any]]:
+        conn = self.connect()
+        if status:
+            rows = conn.execute(
+                "SELECT * FROM verification_queue WHERE status = ? ORDER BY updated_at DESC",
+                (status,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM verification_queue ORDER BY updated_at DESC"
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["candidate_urls"] = json.loads(item.pop("candidate_urls_json") or "[]")
+            except (TypeError, ValueError):
+                item["candidate_urls"] = []
+            out.append(item)
+        return out
+
+    def set_verification_status(self, entry_id: int, status: str, *, reason: str = "") -> bool:
+        conn = self.connect()
+        cur = conn.execute(
+            "UPDATE verification_queue SET status = ?, reason = ?, updated_at = ? WHERE id = ?",
+            (status, reason, utc_now_iso(), entry_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+    def clear_verification_queue(self, status: str | None = "pending") -> int:
+        conn = self.connect()
+        if status:
+            cur = conn.execute("DELETE FROM verification_queue WHERE status = ?", (status,))
+        else:
+            cur = conn.execute("DELETE FROM verification_queue")
+        conn.commit()
+        return cur.rowcount
+
+    def clear_verification_queue_for_paper(self, paper_id: str) -> int:
+        """Drop every queue entry for a paper (used once its PDF is successfully ingested)."""
+        conn = self.connect()
+        cur = conn.execute("DELETE FROM verification_queue WHERE paper_id = ?", (paper_id,))
+        conn.commit()
+        return cur.rowcount

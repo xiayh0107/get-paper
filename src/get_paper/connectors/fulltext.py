@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -20,6 +21,10 @@ from get_paper import __version__
 from get_paper.connectors.elsevier import NON_ELSEVIER_PREPRINT_PREFIXES, FullTextFetchResult
 from get_paper.connectors.openalex import normalize_doi, normalize_pmcid
 from get_paper.connectors.pubmed import PUBMED_BASE_URL, PUBMED_TOOL_NAME, PubMedConnector
+from get_paper.connectors.verification import (
+    TRANSIENT_HTTP_STATUSES,
+    detect_challenge,
+)
 from get_paper.models import ApiUsageRecord, PaperRecord
 from get_paper.scheduler.rate_limiter import TokenBucketRateLimiter
 
@@ -854,6 +859,55 @@ def _html_to_text(raw_html: str) -> str:
     return _clean_plain_text(cleaned)
 
 
+DEFAULT_RETRY_ATTEMPTS = 3
+DEFAULT_RETRY_BASE_SECONDS = 1.5
+DEFAULT_RETRY_MAX_SECONDS = 20.0
+
+
+def _retry_delay(resp: httpx.Response | None, attempt: int) -> float:
+    """Honor `Retry-After` when present, else exponential backoff with a hard ceiling."""
+    if resp is not None:
+        raw = resp.headers.get("retry-after")
+        if raw:
+            try:
+                return min(max(float(raw.strip()), 0.0), DEFAULT_RETRY_MAX_SECONDS)
+            except ValueError:
+                pass
+    return min(DEFAULT_RETRY_BASE_SECONDS * (2 ** (attempt - 1)), DEFAULT_RETRY_MAX_SECONDS)
+
+
+def http_get_with_retry(
+    client: httpx.Client,
+    url: str,
+    *,
+    attempts: int = DEFAULT_RETRY_ATTEMPTS,
+    sleep: Callable[[float], None] | None = None,
+) -> tuple[httpx.Response | None, str]:
+    """GET a URL, retrying transient throttling (429/5xx) with backoff.
+
+    Returns `(response, error)`. A response is returned for any non-retryable status so the
+    caller keeps full control of classification; `response is None` means every attempt
+    raised a transport error or stayed throttled.
+    """
+    wait = sleep or time.sleep
+    last_error = ""
+    resp: httpx.Response | None = None
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            resp = client.get(url)
+        except httpx.HTTPError as exc:
+            last_error = f"Network error fetching {url}: {exc}"
+            if attempt >= attempts:
+                return None, last_error
+            wait(_retry_delay(None, attempt))
+            continue
+        if resp.status_code in TRANSIENT_HTTP_STATUSES and attempt < attempts:
+            wait(_retry_delay(resp, attempt))
+            continue
+        return resp, ""
+    return resp, last_error
+
+
 def fetch_openalex_oa_url(
     paper: PaperRecord,
     *,
@@ -878,24 +932,52 @@ def fetch_openalex_oa_url(
         follow_redirects=True,
     )
     try:
-        try:
-            resp = http_client.get(paper.oa_url)
-        except httpx.HTTPError as exc:
+        resp, net_error = http_get_with_retry(http_client, paper.oa_url)
+        if resp is None:
             return FullTextFetchResult(
                 status="failed",
                 source="openalex_oa",
                 access_type="open_access",
-                entitlement_note=f"Network error fetching OA URL: {exc}",
+                entitlement_note=net_error,
                 source_url=paper.oa_url,
             )
 
-        if resp.status_code in (401, 403):
+        if resp.status_code in (401, 403, 406, 451):
+            # A verification wall (Cloudflare/hCaptcha) is a different problem from a real
+            # permission denial: the browser path can clear the former automatically.
+            body_sample = ""
+            try:
+                body_sample = resp.text[:8000]
+            except Exception:
+                body_sample = ""
+            verdict = detect_challenge(
+                url=str(resp.url), body_sample=body_sample, http_status=resp.status_code
+            )
             return FullTextFetchResult(
                 status="entitlement_denied",
                 source="openalex_oa",
                 access_type="none",
-                entitlement_note=f"OA URL returned HTTP {resp.status_code} (host blocked or requires browser auth).",
+                entitlement_note=(
+                    f"OA URL returned HTTP {resp.status_code} "
+                    f"(verification wall `{verdict.marker}`; browser pass may resolve)"
+                    if verdict.is_bot_check
+                    else f"OA URL returned HTTP {resp.status_code} (host blocked or requires browser auth)."
+                ),
                 source_url=paper.oa_url,
+                challenge_kind=verdict.kind if verdict.is_blocked else "",
+                challenge_marker=verdict.marker,
+            )
+        if resp.status_code == 429 or resp.status_code in TRANSIENT_HTTP_STATUSES:
+            return FullTextFetchResult(
+                status="failed",
+                source="openalex_oa",
+                access_type="open_access",
+                entitlement_note=(
+                    f"OA URL stayed throttled after {DEFAULT_RETRY_ATTEMPTS} attempts "
+                    f"(HTTP {resp.status_code}); retry later."
+                ),
+                source_url=paper.oa_url,
+                retryable=True,
             )
         if resp.status_code != 200:
             return FullTextFetchResult(

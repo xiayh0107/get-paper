@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 import webbrowser
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -21,10 +22,12 @@ from get_paper.cli.common import (
     load_project_config,
 )
 from get_paper.connectors.browser_fetch import (
+    BrowserPDFAttempt,
     candidate_pdf_urls_for_paper,
-    save_pdf_via_macos_browser,
+    save_pdf_via_assisted_browser,
     supports_native_browser_save,
 )
+from get_paper.connectors.verification import DEFAULT_ASSIST_PLAN
 from get_paper.db.repository import Repository
 from get_paper.models import FullTextRecord, PaperRecord
 from get_paper.pipelines.fetch import run_fetch_pipeline
@@ -196,6 +199,24 @@ def _paper_has_archived_pdf(
         and paper.citekey
         and (project_dir / "pdfs" / f"{paper.citekey}.pdf").is_file()
     )
+
+
+def _best_attempt(attempts: list[BrowserPDFAttempt]) -> BrowserPDFAttempt:
+    """Fold per-URL attempts into the single most informative outcome.
+
+    Priority: a saved PDF always wins; otherwise prefer the status that tells the operator
+    what to do next (a verification wall that needs a human beats a generic failure).
+    """
+    if not attempts:
+        return BrowserPDFAttempt(status="not_pdf", note="No candidate URL was attempted.")
+    for a in attempts:
+        if a.status == "saved":
+            return a
+    for wanted in ("needs_human", "bot_check_blocked", "login_required", "unsupported"):
+        for a in attempts:
+            if a.status == wanted:
+                return a
+    return attempts[-1]
 
 
 def collect_gap_items(
@@ -547,6 +568,23 @@ def gaps_fetch(
         "--missing-pdf",
         help="Also download original `.pdf` files (with figures) for papers that currently only have XML/text.",
     ),
+    assist_wait: float = typer.Option(
+        45.0,
+        "--assist-wait",
+        min=0.0,
+        max=300.0,
+        help="Seconds to keep a challenge tab alive while trying to clear a bot check before handing off.",
+    ),
+    no_click: bool = typer.Option(
+        False,
+        "--no-click",
+        help="Detect and wait for verification walls, but never click the verification widget.",
+    ),
+    close_blocked_tabs: bool = typer.Option(
+        False,
+        "--close-blocked-tabs",
+        help="Close the browser tab even when a verification wall still needs the human.",
+    ),
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
@@ -554,7 +592,7 @@ def gaps_fetch(
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
 ) -> None:
-    """Automatically save entitled gap PDFs via your running macOS Edge/Chrome browser and ingest them."""
+    """Automatically save entitled gap PDFs, clearing verification walls where possible."""
     resolved_dir = project_dir.resolve()
     config = load_project_config(resolved_dir, as_json=json_output)
 
@@ -610,11 +648,33 @@ def gaps_fetch(
             if idx > 0:
                 time.sleep(delay)
 
-            attempt = save_pdf_via_macos_browser(
+            attempts = save_pdf_via_assisted_browser(
                 paper=p_rec,
                 dest_pdf_path=pdfs_dir / f"{ck}.pdf",
                 browser_app=resolved_app,
+                plan=replace(DEFAULT_ASSIST_PLAN, wait_seconds=assist_wait),
+                allow_click=not no_click,
+                keep_tab_on_failure=not close_blocked_tabs,
             )
+            attempt = _best_attempt(attempts)
+
+            if attempt.status in (
+                "needs_human",
+                "bot_check_blocked",
+                "login_required",
+                "ip_blocked",
+            ):
+                # Persist the block so `gaps resume` can retry it once the wall is cleared.
+                repo.enqueue_verification(
+                    paper_id=p_rec.id,
+                    citekey=ck,
+                    doi=p_rec.get_identifier("doi"),
+                    attempted_url=attempt.attempted_url,
+                    candidate_urls=candidates,
+                    reason=attempt.note,
+                )
+            elif attempt.status == "saved":
+                repo.clear_verification_queue_for_paper(p_rec.id)
 
             if attempt.status == "saved" and attempt.pdf_path is not None:
                 existing_ft = repo.get_fulltext(p_rec.id)
@@ -726,5 +786,236 @@ def gaps_fetch(
                 r["status"],
                 str(r.get("char_count") or "-"),
                 detail[:95],
+            )
+        console.print(table)
+
+
+@gaps_app.command("verify")
+def gaps_verify(
+    project_dir: Path = typer.Option(
+        Path("."),
+        "--project-dir",
+        "-C",
+        help="Research project directory containing literature.yml.",
+    ),
+    show_all: bool = typer.Option(
+        False,
+        "--all",
+        help="Include resolved/abandoned entries, not just pending ones.",
+    ),
+    limit: int = typer.Option(50, "--limit", "-n", min=1, max=500, help="Max entries to show."),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
+) -> None:
+    """List papers parked behind a human-verification wall, ready for `gaps resume`."""
+    resolved_dir = project_dir.resolve()
+    load_project_config(resolved_dir, as_json=json_output)
+
+    with Repository.for_project(resolved_dir) as repo:
+        entries = repo.list_verification_queue(status=None if show_all else "pending")[:limit]
+
+    payload = {
+        "ok": True,
+        "project_dir": str(resolved_dir),
+        "count": len(entries),
+        "items": [
+            {
+                "id": e["id"],
+                "citekey": e["citekey"],
+                "doi": e["doi"],
+                "status": e["status"],
+                "attempts": e["attempts"],
+                "attempted_url": e["attempted_url"],
+                "reason": e["reason"],
+                "updated_at": e["updated_at"],
+            }
+            for e in entries
+        ],
+        "next_command": f"get-paper gaps resume --project-dir {resolved_dir} --json",
+    }
+    if json_output:
+        emit_json(payload)
+        return
+
+    if not entries:
+        console.print("[bold green]No pending verification entries.[/bold green]")
+        return
+    table = Table(show_header=True, header_style="bold")
+    table.add_column("Citekey")
+    table.add_column("Status")
+    table.add_column("Tries", justify="right")
+    table.add_column("Reason")
+    for e in entries:
+        table.add_row(e["citekey"], e["status"], str(e["attempts"]), str(e["reason"])[:80])
+    console.print(table)
+    console.print(f"  Next: resume with `{payload['next_command']}`")
+
+
+@gaps_app.command("resume")
+def gaps_resume(
+    project_dir: Path = typer.Option(
+        Path("."),
+        "--project-dir",
+        "-C",
+        help="Research project directory containing literature.yml.",
+    ),
+    browser: str | None = typer.Option(
+        None,
+        "--browser",
+        "-b",
+        help="Override Chromium browser app on macOS (e.g. 'Microsoft Edge', 'Google Chrome').",
+    ),
+    limit: int = typer.Option(
+        5,
+        "--limit",
+        "-n",
+        min=1,
+        max=10,
+        help="Max queued papers to retry in this pass.",
+    ),
+    delay: float = typer.Option(
+        1.5,
+        "--delay",
+        min=0.5,
+        max=15.0,
+        help="Polite delay in seconds between consecutive browser tab requests.",
+    ),
+    assist_wait: float = typer.Option(
+        45.0,
+        "--assist-wait",
+        min=0.0,
+        max=300.0,
+        help="Seconds to keep a challenge tab alive while trying to clear a bot check.",
+    ),
+    no_click: bool = typer.Option(
+        False,
+        "--no-click",
+        help="Detect and wait for verification walls, but never click the verification widget.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
+) -> None:
+    """Retry papers parked in the verification queue, clearing walls and ingesting PDFs."""
+    resolved_dir = project_dir.resolve()
+    config = load_project_config(resolved_dir, as_json=json_output)
+
+    try:
+        b_prefs = resolve_effective_browser_prefs(cli_app=browser)
+    except UserConfigError as exc:
+        fail_cli(str(exc), as_json=json_output, code=EXIT_VALIDATION)
+
+    resolved_app = resolve_browser_app_name(b_prefs.app) or "Microsoft Edge"
+    if not supports_native_browser_save(resolved_app):
+        fail_cli(
+            f"`get-paper gaps resume` requires macOS with a Chromium browser; "
+            f"got `{resolved_app}` on `{sys.platform}`.",
+            as_json=json_output,
+            code=EXIT_VALIDATION,
+        )
+
+    pdfs_dir = resolved_dir / "pdfs"
+    plan = replace(DEFAULT_ASSIST_PLAN, wait_seconds=assist_wait)
+    results: list[dict[str, Any]] = []
+    fetched_count = 0
+    still_blocked = 0
+
+    with Repository.for_project(resolved_dir) as repo:
+        entries = repo.list_verification_queue(status="pending")[:limit]
+        for idx, entry in enumerate(entries):
+            p_rec = repo.get_paper(entry["paper_id"])
+            if p_rec is None:
+                repo.set_verification_status(
+                    entry["id"], "orphaned", reason="Paper no longer exists."
+                )
+                continue
+            ck = p_rec.citekey or p_rec.id
+            if idx > 0:
+                time.sleep(delay)
+
+            attempts = save_pdf_via_assisted_browser(
+                paper=p_rec,
+                dest_pdf_path=pdfs_dir / f"{ck}.pdf",
+                browser_app=resolved_app,
+                plan=plan,
+                allow_click=not no_click,
+            )
+            attempt = _best_attempt(attempts)
+
+            if attempt.status == "saved" and attempt.pdf_path is not None:
+                ingest = run_fetch_pipeline(
+                    project_dir=resolved_dir,
+                    config=config,
+                    repo=repo,
+                    source="local_pdf",
+                    paper_refs=[p_rec.id],
+                    explicit_pdf=attempt.pdf_path,
+                    limit=1,
+                    force=True,
+                )
+                ingested_ok = ingest.fetched_count == 1
+                char_count = ingest.items[0].char_count if ingest.items else 0
+                if ingested_ok:
+                    fetched_count += 1
+                    repo.clear_verification_queue_for_paper(p_rec.id)
+                results.append(
+                    {
+                        "citekey": ck,
+                        "status": "fetched" if ingested_ok else "extract_failed",
+                        "resolved_by": attempt.resolved_by,
+                        "pdf_path": str(attempt.pdf_path),
+                        "char_count": char_count,
+                        "note": attempt.note,
+                    }
+                )
+            else:
+                still_blocked += 1
+                repo.enqueue_verification(
+                    paper_id=p_rec.id,
+                    citekey=ck,
+                    doi=p_rec.get_identifier("doi"),
+                    attempted_url=attempt.attempted_url,
+                    candidate_urls=candidate_pdf_urls_for_paper(p_rec),
+                    reason=attempt.note,
+                    status="pending" if attempt.status == "needs_human" else "failed",
+                )
+                results.append(
+                    {
+                        "citekey": ck,
+                        "status": attempt.status,
+                        "resolved_by": attempt.resolved_by,
+                        "pdf_path": None,
+                        "char_count": 0,
+                        "note": attempt.note,
+                    }
+                )
+
+    payload = {
+        "ok": True,
+        "browser_app": resolved_app,
+        "attempted": len(results),
+        "fetched": fetched_count,
+        "still_blocked": still_blocked,
+        "items": results,
+    }
+    if json_output:
+        emit_json(payload)
+        return
+
+    console.print(
+        f"[bold green]Verification resume complete[/bold green] via `{resolved_app}` "
+        f"(attempted={len(results)}, fetched={fetched_count}, still_blocked={still_blocked})"
+    )
+    if results:
+        table = Table(show_header=True, header_style="bold")
+        table.add_column("Citekey")
+        table.add_column("Status")
+        table.add_column("Cleared by")
+        table.add_column("Chars", justify="right")
+        table.add_column("Details")
+        for r in results:
+            table.add_row(
+                r["citekey"],
+                r["status"],
+                r.get("resolved_by") or "-",
+                str(r.get("char_count") or "-"),
+                str(r.get("note", ""))[:70],
             )
         console.print(table)

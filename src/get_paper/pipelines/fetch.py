@@ -105,6 +105,7 @@ class FetchOutcome:
     policy_restricted_count: int = 0
     not_found_count: int = 0
     failed_count: int = 0
+    challenge_queued_count: int = 0
     abstracts_backfilled: int = 0
     quota_exceeded: bool = False
     entitlement_gaps_path: Path | None = None
@@ -421,6 +422,18 @@ def run_fetch_pipeline(
                         pdf_rel = str(result.pdf_path)
             elif result.status == "entitlement_denied":
                 outcome.entitlement_denied_count += 1
+                # A verification wall (Cloudflare/hCaptcha) is recoverable by the browser
+                # path, so park the paper for `gaps resume` instead of dropping it silently.
+                if getattr(result, "challenge_kind", "") == "bot_check":
+                    repo.enqueue_verification(
+                        paper_id=paper.id,
+                        citekey=paper.citekey or paper.id,
+                        doi=paper.get_identifier("doi"),
+                        attempted_url=result.source_url or paper.oa_url,
+                        candidate_urls=[result.source_url] if result.source_url else [],
+                        reason=result.entitlement_note,
+                    )
+                    outcome.challenge_queued_count += 1
             elif result.status == "policy_restricted":
                 outcome.policy_restricted_count += 1
             elif result.status == "not_found":
@@ -480,6 +493,7 @@ def run_fetch_pipeline(
         "policy_restricted": outcome.policy_restricted_count,
         "not_found": outcome.not_found_count,
         "failed": outcome.failed_count,
+        "challenge_queued": outcome.challenge_queued_count,
         "abstracts_backfilled": outcome.abstracts_backfilled,
         "dry_run": dry_run,
     }

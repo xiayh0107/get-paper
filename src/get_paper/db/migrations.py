@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib.resources
 import sqlite3
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 MIGRATION_V1_TO_V2 = """
 CREATE TABLE IF NOT EXISTS paper_fulltexts (
@@ -23,6 +23,26 @@ CREATE TABLE IF NOT EXISTS paper_fulltexts (
   FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_paper_fulltexts_status ON paper_fulltexts(status);
+"""
+
+
+MIGRATION_V3_TO_V4 = """
+CREATE TABLE IF NOT EXISTS verification_queue (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  paper_id TEXT NOT NULL,
+  citekey TEXT NOT NULL DEFAULT '',
+  doi TEXT,
+  attempted_url TEXT,
+  candidate_urls_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'pending',
+  reason TEXT NOT NULL DEFAULT '',
+  attempts INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(paper_id, attempted_url),
+  FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_verification_queue_status ON verification_queue(status);
 """
 
 
@@ -52,6 +72,11 @@ def apply_migrations(conn: sqlite3.Connection) -> None:
         conn.commit()
     elif current == 2:
         _ensure_pdf_path_column(conn)
+        conn.executescript(MIGRATION_V3_TO_V4)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+        conn.commit()
+    elif current == 3:
+        conn.executescript(MIGRATION_V3_TO_V4)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
         conn.commit()
     elif current > SCHEMA_VERSION:

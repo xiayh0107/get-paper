@@ -48,6 +48,12 @@ class FullTextFetchResult:
     pdf_bytes: bytes | None = None
     pdf_path: str | None = None
     discovered_identifiers: dict[str, str] = field(default_factory=dict)
+    #: Set when the block is a verification wall (not a plain permission denial), so the
+    #: caller can queue the paper for browser-assisted resolution instead of giving up.
+    challenge_kind: str = ""
+    challenge_marker: str = ""
+    #: True when the failure is transient throttling that a backoff retry may clear.
+    retryable: bool = False
 
 
 def _local_name(tag: str) -> str:

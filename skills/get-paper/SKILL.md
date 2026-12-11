@@ -137,9 +137,18 @@ scholarly sites directly or hand-edit `data/papers.sqlite`.
        get-paper gaps fetch --project-dir <dir> --browser "Microsoft Edge" --limit 5 --json
        get-paper gaps fetch --project-dir <dir> --browser "Microsoft Edge" --missing-pdf --tier all --limit 5 --json
        ```
-     - **Interactive Fallback ONLY when `gaps fetch` reports `login_required` or `bot_check_blocked`**
-       (or on non-macOS / Safari / Firefox): open those specific remaining DOIs in Edge and never
-       bypass login or CAPTCHA:
+     - **Verification Walls Are Cleared In-Place, Not Abandoned**: when a publisher shows
+       Cloudflare / hCaptcha, `gaps fetch` keeps that tab alive, waits out the JavaScript challenge,
+       optionally clicks the embedded verification widget, and saves the PDF as soon as the wall
+       clears (tunable with `--assist-wait <seconds>`, default 45; `--no-click` to only wait).
+       Whatever still fails is persisted automatically, so retry it in one call:
+       ```bash
+       get-paper gaps verify --project-dir <dir> --json          # inspect pending blocks
+       get-paper gaps resume --project-dir <dir> --limit 5 --json # auto-clear + ingest
+       ```
+     - **Interactive Fallback ONLY when a paper still shows `login_required`** (institutional SSO
+       needs one real sign-in) or remains `needs_human` after `--assist-wait`: open those specific
+       remaining DOIs in Edge:
        ```bash
        get-paper gaps open --project-dir <dir> --browser "Microsoft Edge" --limit 5 --json
        ```

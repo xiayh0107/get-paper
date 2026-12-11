@@ -158,3 +158,21 @@ CREATE INDEX IF NOT EXISTS idx_extractions_paper_schema ON extractions(paper_id,
 CREATE INDEX IF NOT EXISTS idx_sync_runs_started ON sync_runs(started_at);
 CREATE INDEX IF NOT EXISTS idx_dedup_candidates_status ON dedup_candidates(status);
 CREATE INDEX IF NOT EXISTS idx_paper_fulltexts_status ON paper_fulltexts(status);
+
+CREATE TABLE IF NOT EXISTS verification_queue (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  paper_id TEXT NOT NULL,
+  citekey TEXT NOT NULL DEFAULT '',
+  doi TEXT,
+  attempted_url TEXT,
+  candidate_urls_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'pending',
+  reason TEXT NOT NULL DEFAULT '',
+  attempts INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(paper_id, attempted_url),
+  FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_verification_queue_status ON verification_queue(status);
