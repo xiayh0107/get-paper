@@ -698,16 +698,9 @@ def resolve_challenge_in_tab(
             if res.page_sample:
                 # The saved page is authoritative: it may reveal a wall that the tab
                 # title already hid behind a redirect.
-                sample_verdict = detect_challenge(
-                    url=state.url, title=state.title, body_sample=res.page_sample
-                )
+                sample_verdict = detect_challenge(body_sample=res.page_sample)
                 if sample_verdict.is_bot_check:
-                    state = TabState(
-                        url=state.url,
-                        title=state.title,
-                        loading=state.loading,
-                        body_sample=res.page_sample,
-                    )
+                    state = TabState(body_sample=res.page_sample)
             continue
 
         if state.gone:

@@ -195,6 +195,7 @@ def test_save_pdf_via_assisted_browser_leaves_tab_open_and_needs_human(
     )
     closed: list[int] = []
 
+    monkeypatch.setattr(bf, "supports_native_browser_save", lambda _app: True)
     monkeypatch.setattr(
         bf,
         "_open_tab",
@@ -241,6 +242,7 @@ def test_save_pdf_via_assisted_browser_saves_directly(
     )
     dest = tmp_path / "x.pdf"
 
+    monkeypatch.setattr(bf, "supports_native_browser_save", lambda _app: True)
     monkeypatch.setattr(
         bf,
         "_open_tab",
@@ -388,12 +390,11 @@ def test_gaps_verify_and_resume_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert payload["count"] == 1
     assert payload["items"][0]["citekey"] == "blocked2026paper"
 
-    # `resume` hard-fails early on a non-Chromium platform rather than silently doing nothing.
-    res_resume = runner.invoke(app, ["gaps", "resume", "--project-dir", str(proj), "--json"])
-    if bf.supports_native_browser_save("Microsoft Edge"):
-        assert res_resume.exit_code in (0, 2)
-    else:
-        assert res_resume.exit_code == 2
+    # `resume` hard-fails early on an unsupported browser/platform rather than silently doing nothing.
+    res_resume = runner.invoke(
+        app, ["gaps", "resume", "--project-dir", str(proj), "--browser", "Safari", "--json"]
+    )
+    assert res_resume.exit_code == 2
 
 
 # ---------------------------------------------------------------------------
