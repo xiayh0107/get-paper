@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Callable
+from difflib import SequenceMatcher
 from typing import Any
 
 import httpx
@@ -336,6 +337,42 @@ class OpenAlexConnector(SourceConnector):
             return None
         return self.normalize(results[0])
 
+    def fetch_work_by_title(
+        self, title: str, *, min_similarity: float = 0.85
+    ) -> PaperRecord | None:
+        """Resolve a paper by exact/near-exact title with a strict similarity guard."""
+        cleaned = title.strip()
+        if not cleaned:
+            return None
+        target_norm = re.sub(r"[^a-z0-9]+", " ", cleaned.lower()).strip()
+        if not target_norm:
+            return None
+
+        # OpenAlex title.search filter rejects unescaped commas/colons cleanly when stripped
+        safe_q = re.sub(r"[,:|]+", " ", cleaned).strip()
+        params = {"filter": f"title.search:{safe_q}", "per-page": 5}
+        try:
+            payload, _, _ = self._request_json("/works", params, api_name="openalex_work_by_title")
+        except Exception:
+            return None
+        results = payload.get("results") or []
+        best_raw: dict[str, Any] | None = None
+        best_sim = 0.0
+        for raw in results:
+            cand_title = str(raw.get("display_name") or raw.get("title") or "").strip()
+            cand_norm = re.sub(r"[^a-z0-9]+", " ", cand_title.lower()).strip()
+            if not cand_norm:
+                continue
+            sim = SequenceMatcher(None, target_norm, cand_norm).ratio()
+            if cand_norm == target_norm:
+                return self.normalize(raw)
+            if sim > best_sim:
+                best_sim = sim
+                best_raw = raw
+        if best_raw is not None and best_sim >= min_similarity:
+            return self.normalize(best_raw)
+        return None
+
     def fetch_citing_works(
         self,
         openalex_id: str,
@@ -405,18 +442,75 @@ class OpenAlexConnector(SourceConnector):
                 pub_year = None
 
         primary_loc = raw_record.get("primary_location") or {}
+        best_oa_loc = raw_record.get("best_oa_location") or {}
+        all_locs = raw_record.get("locations") or []
         source_obj = primary_loc.get("source") or {}
         source_title = source_obj.get("display_name")
-        license_str = primary_loc.get("license")
+        license_str = primary_loc.get("license") or best_oa_loc.get("license")
 
         oa_obj = raw_record.get("open_access") or {}
-        is_oa = bool(oa_obj.get("is_oa", False))
+        is_oa = bool(oa_obj.get("is_oa", False)) or bool(best_oa_loc.get("is_oa", False))
         oa_status = oa_obj.get("oa_status")
+
+        # Prefer direct repository PDFs (arXiv / PMC / Zenodo / institutional repos) over flaky landings
+        repo_pdf_url: str | None = None
+        arxiv_url_hint: str | None = None
+        for loc in [best_oa_loc, *all_locs, primary_loc]:
+            if not isinstance(loc, dict):
+                continue
+            loc_pdf = loc.get("pdf_url")
+            loc_land = loc.get("landing_page_url")
+            for u in (loc_pdf, loc_land):
+                if isinstance(u, str) and "arxiv.org/" in u.lower() and not arxiv_url_hint:
+                    arxiv_url_hint = u
+            loc_src = loc.get("source") or {}
+            src_type = str(loc_src.get("type") or "").lower()
+            if (
+                not repo_pdf_url
+                and isinstance(loc_pdf, str)
+                and loc_pdf.startswith(("http://", "https://"))
+                and (
+                    src_type == "repository"
+                    or any(
+                        host in loc_pdf.lower()
+                        for host in (
+                            "arxiv.org/",
+                            "ncbi.nlm.nih.gov/pmc",
+                            "europepmc.org",
+                            "zenodo.org",
+                            "hal.",
+                        )
+                    )
+                )
+            ):
+                repo_pdf_url = loc_pdf
+
         oa_url = (
-            oa_obj.get("oa_url")
+            repo_pdf_url
+            or best_oa_loc.get("pdf_url")
+            or oa_obj.get("oa_url")
             or primary_loc.get("pdf_url")
+            or best_oa_loc.get("landing_page_url")
             or primary_loc.get("landing_page_url")
         )
+
+        # Auto-discover canonical arXiv ID from DataCite DOI (`10.48550/arXiv.*`) or arXiv locations
+        arxiv_id_val: str | None = None
+        if doi and doi.startswith("10.48550/arxiv."):
+            arxiv_id_val = re.sub(r"^10\.48550/arxiv\.", "", doi, flags=re.IGNORECASE)
+            arxiv_id_val = re.sub(r"v\d+$", "", arxiv_id_val, flags=re.IGNORECASE)
+        elif arxiv_url_hint:
+            m_ax = re.search(
+                r"arxiv\.org/(?:abs|pdf|html)/([a-z\-]+(?:\.[a-z\-]+)?/\d{7}|\d{4}\.\d{4,5})",
+                arxiv_url_hint,
+                flags=re.IGNORECASE,
+            )
+            if m_ax:
+                arxiv_id_val = m_ax.group(1).lower()
+        if arxiv_id_val:
+            identifiers.append(
+                Identifier(id_type="arxiv_id", id_value=arxiv_id_val, source=self.source_name)
+            )
 
         # Normalize authors & primary institution
         authors: list[AuthorRecord] = []

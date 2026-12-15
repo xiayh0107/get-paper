@@ -6,7 +6,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from get_paper.config import LiteratureConfig
+from get_paper.connectors.arxiv import ArxivConnector
 from get_paper.connectors.openalex import OpenAlexConnector
+from get_paper.connectors.pubmed import PubMedConnector
+from get_paper.connectors.semantic_scholar import SemanticScholarConnector
 from get_paper.db.repository import Repository
 from get_paper.exporters.markdown import export_weekly_digest_md
 from get_paper.pipelines.sync import SyncOutcome, run_sync
@@ -24,16 +27,24 @@ def run_watch(
     repo: Repository,
     connector: OpenAlexConnector,
     *,
+    pubmed_connector: PubMedConnector | None = None,
+    arxiv_connector: ArxivConnector | None = None,
+    s2_connector: SemanticScholarConnector | None = None,
     dry_run: bool = False,
     max_records_override: int | None = None,
+    since_days_override: int | None = None,
 ) -> WatchOutcome:
     sync_out = run_sync(
         project_dir=project_dir,
         config=config,
         repo=repo,
         connector=connector,
+        pubmed_connector=pubmed_connector,
+        arxiv_connector=arxiv_connector,
+        s2_connector=s2_connector,
         dry_run=dry_run,
         max_records_override=max_records_override,
+        since_days_override=since_days_override,
         run_type="watch",
     )
 

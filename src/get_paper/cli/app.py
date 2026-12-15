@@ -12,6 +12,7 @@ from get_paper.cli.cmd_enrich import enrich_command
 from get_paper.cli.cmd_extract import extract_app
 from get_paper.cli.cmd_fetch import fetch_command
 from get_paper.cli.cmd_gaps import gaps_app
+from get_paper.cli.cmd_grab import grab_command
 from get_paper.cli.cmd_graph import graph_command
 from get_paper.cli.cmd_init import init_command
 from get_paper.cli.cmd_lookup import lookup_command
@@ -54,6 +55,7 @@ def root_callback(
 app.command("init")(init_command)
 app.command("search")(search_command)
 app.command("lookup")(lookup_command)
+app.command("grab")(grab_command)
 app.command("add")(add_command)
 app.command("sync")(sync_command)
 app.command("enrich")(enrich_command)

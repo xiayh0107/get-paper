@@ -14,8 +14,10 @@ from get_paper.cli.common import (
     emit_json,
     fail_cli,
     load_project_config,
+    make_arxiv_connector,
     make_openalex_connector,
     make_pubmed_connector,
+    make_s2_connector,
 )
 from get_paper.db.repository import Repository
 from get_paper.pipelines.add import parse_paper_refs_from_text, run_add_pipeline
@@ -25,7 +27,13 @@ from get_paper.pipelines.ranking import build_reading_queue
 def add_command(
     refs: list[str] | None = typer.Argument(
         None,
-        help="One or more DOIs, PMIDs, PMCIDs, or OpenAlex W-IDs to add.",
+        help="One or more DOIs, arXiv IDs (e.g. 1706.03762), PMIDs, PMCIDs, or OpenAlex W-IDs to add.",
+    ),
+    title: list[str] | None = typer.Option(
+        None,
+        "--title",
+        "-t",
+        help="Optional paper title(s) to resolve and add (repeatable; guarded by >=0.85 similarity).",
     ),
     project_dir: Path = typer.Option(
         Path("."),
@@ -37,7 +45,7 @@ def add_command(
         None,
         "--file",
         "-f",
-        help="Optional text/Markdown/HTML/BibTeX file from which DOIs & PMIDs are automatically extracted.",
+        help="Optional text/Markdown/HTML/BibTeX file from which DOIs, arXiv IDs & PMIDs are extracted.",
     ),
     requeue: bool = typer.Option(
         False,
@@ -51,7 +59,7 @@ def add_command(
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
 ) -> None:
-    """Resolve and add explicit DOIs, PMIDs, PMCIDs, OpenAlex IDs, or extracted references from a file."""
+    """Resolve and add explicit DOIs, arXiv IDs, PMIDs, PMCIDs, OpenAlex IDs, titles, or file references."""
     collected: list[str] = list(refs or [])
     if file is not None:
         fpath = file.expanduser().resolve()
@@ -63,9 +71,10 @@ def add_command(
             parse_paper_refs_from_text(fpath.read_text(encoding="utf-8", errors="ignore"))
         )
 
-    if not collected:
+    cleaned_titles = [t.strip() for t in (title or []) if t and t.strip()]
+    if not collected and not cleaned_titles:
         fail_cli(
-            "Provide at least one DOI/PMID/OpenAlex ID argument or `--file <path>`.",
+            "Provide at least one DOI/arXiv ID/PMID/OpenAlex ID argument, `--title`, or `--file <path>`.",
             as_json=json_output,
             code=EXIT_VALIDATION,
         )
@@ -74,6 +83,8 @@ def add_command(
     config = load_project_config(resolved_dir, as_json=json_output)
     oa_conn = make_openalex_connector(resolved_dir, config, as_json=json_output)
     pm_conn = make_pubmed_connector(resolved_dir, config, as_json=json_output)
+    ax_conn = make_arxiv_connector(resolved_dir, config)
+    s2_conn = make_s2_connector(resolved_dir, config, as_json=json_output)
     tier_counts: dict[str, int] | None = None
 
     try:
@@ -83,8 +94,11 @@ def add_command(
                 config=config,
                 repo=repo,
                 refs=collected,
+                titles=cleaned_titles,
                 openalex=oa_conn,
                 pubmed=pm_conn,
+                arxiv=ax_conn,
+                s2=s2_conn,
                 dry_run=dry_run,
             )
             if requeue and not dry_run and (outcome.added_count > 0 or outcome.updated_count > 0):
@@ -93,6 +107,8 @@ def add_command(
     finally:
         oa_conn.close()
         pm_conn.close()
+        ax_conn.close()
+        s2_conn.close()
 
     payload = {
         "ok": outcome.run.status == "succeeded",
@@ -113,6 +129,7 @@ def add_command(
                 "paper_id": it.paper_id,
                 "citekey": it.citekey,
                 "doi": it.doi,
+                "arxiv_id": it.arxiv_id,
                 "pmid": it.pmid,
                 "pmcid": it.pmcid,
                 "has_abstract": it.has_abstract,

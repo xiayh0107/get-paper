@@ -149,6 +149,27 @@ SUPPORTED_CONFIG_KEYS: dict[str, dict[str, Any]] = {
         "secret": False,
         "description": "Default directory to scan for downloaded/Zotero PDFs (e.g. '~/Downloads' or '~/Zotero/storage').",
     },
+    "s2.api_key": {
+        "section": "s2",
+        "field": "api_key",
+        "type": "str",
+        "secret": True,
+        "description": "Optional Semantic Scholar Academic Graph API key (raises polite limit to 5 req/s, chmod 600).",
+    },
+    "s2.requests_per_second": {
+        "section": "s2",
+        "field": "requests_per_second",
+        "type": "float",
+        "secret": False,
+        "description": "Default Semantic Scholar request rate limit (0 < rps <= 10; defaults to 5.0 with key, 1.0 without).",
+    },
+    "unpaywall.email": {
+        "section": "unpaywall",
+        "field": "email",
+        "type": "str",
+        "secret": False,
+        "description": "Email for Unpaywall v2 OA lookup API (falls back to openalex.mailto).",
+    },
 }
 
 
@@ -243,6 +264,25 @@ class UserBrowserConfig(BaseModel):
         return low
 
 
+class UserS2Config(BaseModel):
+    api_key: str | None = None
+    requests_per_second: float | None = Field(default=None, gt=0.0, le=10.0)
+
+    @field_validator("api_key", mode="before")
+    @classmethod
+    def _strip_empty_strings(cls, value: Any) -> Any:
+        return _clean_optional_str(value)
+
+
+class UserUnpaywallConfig(BaseModel):
+    email: str | None = None
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _strip_empty_strings(cls, value: Any) -> Any:
+        return _clean_optional_str(value)
+
+
 class UserConfig(BaseModel):
     """User-wide preferences and credentials stored in ~/.config/get-paper/config.toml."""
 
@@ -254,6 +294,8 @@ class UserConfig(BaseModel):
     springer: UserSpringerConfig = Field(default_factory=UserSpringerConfig)
     ncbi: UserNcbiConfig = Field(default_factory=UserNcbiConfig)
     browser: UserBrowserConfig = Field(default_factory=UserBrowserConfig)
+    s2: UserS2Config = Field(default_factory=UserS2Config)
+    unpaywall: UserUnpaywallConfig = Field(default_factory=UserUnpaywallConfig)
 
     def has_secrets(self) -> bool:
         if (
@@ -264,6 +306,7 @@ class UserConfig(BaseModel):
             or self.springer.api_key
             or self.springer.tdm_api_key
             or self.ncbi.api_key
+            or self.s2.api_key
         ):
             return True
         extra = self.model_extra or {}
@@ -452,6 +495,21 @@ def render_user_config_toml(cfg: UserConfig) -> str:
             f"mode = {_format_toml_value(cfg.browser.mode or '')}",
             f"app = {_format_toml_value(cfg.browser.app or '')}",
             f"downloads_dir = {_format_toml_value(cfg.browser.downloads_dir or '')}",
+            "",
+            "[s2]",
+            f"api_key = {_format_toml_value(cfg.s2.api_key or '')}",
+        ]
+    )
+    if cfg.s2.requests_per_second is not None:
+        lines.append(f"requests_per_second = {_format_toml_value(cfg.s2.requests_per_second)}")
+    else:
+        lines.append("# requests_per_second = 5.0  # auto: 5.0 with api_key, 1.0 without")
+
+    lines.extend(
+        [
+            "",
+            "[unpaywall]",
+            f"email = {_format_toml_value(cfg.unpaywall.email or '')}",
         ]
     )
 
@@ -1011,6 +1069,116 @@ def resolve_effective_browser_prefs(
         app_source=app_src,
         downloads_dir=dl,
         downloads_dir_source=dl_src,
+        config_path=target,
+        config_exists=_safe_exists(target),
+    )
+
+
+@dataclass(frozen=True)
+class EffectiveS2Auth:
+    api_key: str | None
+    api_key_source: str
+    requests_per_second: float
+    requests_per_second_source: str
+    config_path: Path
+    config_exists: bool
+    permission_warning: str | None = None
+
+
+def resolve_effective_s2_auth(
+    *,
+    api_key_env: str = "S2_API_KEY",
+    project_rps: float | None = None,
+    user_config: UserConfig | None = None,
+    config_path: Path | None = None,
+) -> EffectiveS2Auth:
+    """Resolve optional Semantic Scholar Academic Graph credentials & polite rate limit."""
+    target = config_path or user_config_path()
+    implicit_default = config_path is None and not os.environ.get(USER_CONFIG_ENV_VAR, "").strip()
+    loaded = (
+        user_config
+        if user_config is not None
+        else load_user_config(target, ignore_permission_error=implicit_default)
+    )
+
+    env_key = _clean_optional_str(os.environ.get(api_key_env))
+    if env_key:
+        api_key, api_key_src = env_key, f"env:{api_key_env}"
+    elif loaded.s2.api_key:
+        api_key, api_key_src = loaded.s2.api_key, "user_config"
+    else:
+        api_key, api_key_src = None, "unset"
+
+    if project_rps is not None:
+        rps, rps_src = project_rps, "literature.yml"
+    elif loaded.s2.requests_per_second is not None:
+        rps, rps_src = loaded.s2.requests_per_second, "user_config"
+    else:
+        rps = 5.0 if api_key else 1.0
+        rps_src = "default"
+
+    warn = check_config_permissions(target) if loaded.has_secrets() else None
+
+    return EffectiveS2Auth(
+        api_key=api_key,
+        api_key_source=api_key_src,
+        requests_per_second=rps,
+        requests_per_second_source=rps_src,
+        config_path=target,
+        config_exists=_safe_exists(target),
+        permission_warning=warn,
+    )
+
+
+@dataclass(frozen=True)
+class EffectiveUnpaywallConfig:
+    email: str | None
+    email_source: str
+    config_path: Path
+    config_exists: bool
+
+
+def resolve_effective_unpaywall_email(
+    *,
+    cli_email: str | None = None,
+    project_mailto: str | None = None,
+    user_config: UserConfig | None = None,
+    config_path: Path | None = None,
+) -> EffectiveUnpaywallConfig:
+    """Resolve Unpaywall contact email with fallback to openalex.mailto / ncbi.email."""
+    target = config_path or user_config_path()
+    implicit_default = config_path is None and not os.environ.get(USER_CONFIG_ENV_VAR, "").strip()
+    loaded = (
+        user_config
+        if user_config is not None
+        else load_user_config(target, ignore_permission_error=implicit_default)
+    )
+
+    clean_cli = _clean_optional_str(cli_email)
+    env_email = _clean_optional_str(os.environ.get("UNPAYWALL_EMAIL"))
+    env_oa = _clean_optional_str(os.environ.get("OPENALEX_MAILTO"))
+    clean_proj = _clean_optional_str(project_mailto)
+
+    if clean_cli:
+        email, src = clean_cli, "cli"
+    elif env_email:
+        email, src = env_email, "env:UNPAYWALL_EMAIL"
+    elif loaded.unpaywall.email:
+        email, src = loaded.unpaywall.email, "user_config"
+    elif clean_proj:
+        email, src = clean_proj, "literature.yml"
+    elif env_oa:
+        email, src = env_oa, "env:OPENALEX_MAILTO"
+    elif loaded.openalex.mailto:
+        email, src = loaded.openalex.mailto, "user_config:openalex.mailto"
+    elif loaded.ncbi.email:
+        email, src = loaded.ncbi.email, "user_config:ncbi.email"
+    else:
+        email, src = None, "unset"
+
+    return EffectiveUnpaywallConfig(
+        email=email,
+        email_source=src,
         config_path=target,
         config_exists=_safe_exists(target),
     )

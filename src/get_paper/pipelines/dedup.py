@@ -12,7 +12,17 @@ from typing import Any
 from get_paper.db.repository import Repository
 from get_paper.models import DedupCandidate, PaperRecord
 
-P2_ID_PRIORITY = ("scopus_id", "eid", "pmid", "pubmed_id", "pii", "openalex_id", "pmcid")
+P2_ID_PRIORITY = (
+    "scopus_id",
+    "eid",
+    "pmid",
+    "pubmed_id",
+    "arxiv_id",
+    "pii",
+    "openalex_id",
+    "pmcid",
+    "s2_id",
+)
 
 
 def normalize_title(title: str) -> str:

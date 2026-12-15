@@ -30,6 +30,20 @@ sources:
     document_types:
       - article
       - review
+  arxiv:
+    enabled: false
+    query: '"LLM agent" AND "literature review"'
+    categories:
+      - cs.AI
+      - cs.CL
+    since: 2022
+    sort: submitted
+    requests_per_second: 0.34
+  semantic_scholar:
+    enabled: false
+    query: 'LLM agent literature review'
+    since: 2022
+    open_access_only: false
 
 sync:
   schedule: weekly

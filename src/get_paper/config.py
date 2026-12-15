@@ -102,11 +102,37 @@ class PubMedSourceConfig(BaseModel):
         ).api_key
 
 
+class ArxivSourceConfig(BaseModel):
+    enabled: bool = False
+    query: str = ""
+    categories: list[str] = Field(default_factory=list)
+    author: str | None = None
+    since: int | None = Field(default=None, ge=1991, le=2100)
+    until: int | None = Field(default=None, ge=1991, le=2100)
+    since_days: int | None = Field(default=None, ge=1, le=3650)
+    sort: Literal["relevance", "submitted", "updated"] = "submitted"
+    requests_per_second: float = Field(default=0.34, gt=0.0, le=5.0)
+
+
+class SemanticScholarSourceConfig(BaseModel):
+    enabled: bool = False
+    query: str = ""
+    since: int | None = Field(default=None, ge=1800, le=2100)
+    until: int | None = Field(default=None, ge=1800, le=2100)
+    open_access_only: bool = False
+    api_key_env: str = "S2_API_KEY"
+    requests_per_second: float | None = Field(default=None, gt=0.0, le=10.0)
+
+
 class SourcesConfig(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     openalex: OpenAlexSourceConfig = Field(default_factory=OpenAlexSourceConfig)
     pubmed: PubMedSourceConfig = Field(default_factory=PubMedSourceConfig)
+    arxiv: ArxivSourceConfig = Field(default_factory=ArxivSourceConfig)
+    semantic_scholar: SemanticScholarSourceConfig = Field(
+        default_factory=SemanticScholarSourceConfig
+    )
 
     def extra_enabled_sources(self) -> list[str]:
         extra = self.model_extra or {}

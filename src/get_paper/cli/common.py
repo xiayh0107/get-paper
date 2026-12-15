@@ -11,13 +11,18 @@ import typer
 from rich.console import Console
 
 from get_paper.config import ConfigError, LiteratureConfig, load_config
+from get_paper.connectors.arxiv import ArxivConnector
+from get_paper.connectors.oa_cascade import UnpaywallResolver
 from get_paper.connectors.openalex import OpenAlexConnector
 from get_paper.connectors.pubmed import PubMedConnector
+from get_paper.connectors.semantic_scholar import SemanticScholarConnector
 from get_paper.scheduler.cache import PolicyAwareCache
 from get_paper.user_config import (
     UserConfigError,
     resolve_effective_ncbi_auth,
     resolve_effective_openalex_auth,
+    resolve_effective_s2_auth,
+    resolve_effective_unpaywall_email,
 )
 
 EXIT_OK = 0
@@ -144,3 +149,106 @@ def make_pubmed_connector(
         cache=cache,
         cache_ttl_seconds=ttl,
     )
+
+
+def _resolve_standalone_cache(
+    project_dir: Path | None,
+    subdir: str,
+    *,
+    ttl: int,
+    policy_name: str,
+) -> PolicyAwareCache | None:
+    if ttl <= 0:
+        return None
+    if project_dir is not None:
+        cache_dir = project_dir / "data" / "cache"
+    else:
+        xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+        base_cache = Path(xdg_cache).expanduser().resolve() if xdg_cache else Path.home() / ".cache"
+        cache_dir = base_cache / "get-paper" / subdir
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        return PolicyAwareCache(cache_dir, policy_profile=policy_name)
+    except OSError:
+        return None
+
+
+def make_arxiv_connector(
+    project_dir: Path | None,
+    config: LiteratureConfig | None = None,
+    *,
+    no_cache: bool = False,
+) -> ArxivConnector:
+    """Create a configured ArxivConnector honoring project/XDG cache and polite rate limits."""
+    if config is not None:
+        ax_cfg = config.sources.arxiv
+        rps = ax_cfg.requests_per_second
+        ttl = 0 if no_cache else config.sync.cache_ttl_seconds
+        policy_name = config.policy_profile.use_case
+    else:
+        rps = 0.34
+        ttl = 0 if no_cache else 21600
+        policy_name = "academic_research"
+
+    cache = _resolve_standalone_cache(project_dir, "arxiv", ttl=ttl, policy_name=policy_name)
+    return ArxivConnector(requests_per_second=rps, cache=cache, cache_ttl_seconds=ttl)
+
+
+def make_s2_connector(
+    project_dir: Path | None,
+    config: LiteratureConfig | None = None,
+    *,
+    no_cache: bool = False,
+    as_json: bool = False,
+) -> SemanticScholarConnector:
+    """Create a configured SemanticScholarConnector honoring ~/.config/get-paper/config.toml."""
+    try:
+        if config is not None:
+            s2_cfg = config.sources.semantic_scholar
+            auth = resolve_effective_s2_auth(
+                api_key_env=s2_cfg.api_key_env,
+                project_rps=s2_cfg.requests_per_second,
+            )
+            ttl = 0 if no_cache else config.sync.cache_ttl_seconds
+            policy_name = config.policy_profile.use_case
+        else:
+            auth = resolve_effective_s2_auth()
+            ttl = 0 if no_cache else 21600
+            policy_name = "academic_research"
+    except UserConfigError as exc:
+        fail_cli(str(exc), as_json=as_json, code=EXIT_VALIDATION)
+
+    if auth.permission_warning and not as_json:
+        err_console.print(f"[yellow]Warning:[/yellow] {auth.permission_warning}")
+
+    cache = _resolve_standalone_cache(project_dir, "s2", ttl=ttl, policy_name=policy_name)
+    return SemanticScholarConnector(
+        api_key=auth.api_key,
+        requests_per_second=auth.requests_per_second,
+        cache=cache,
+        cache_ttl_seconds=ttl,
+    )
+
+
+def make_unpaywall_resolver(
+    project_dir: Path | None,
+    config: LiteratureConfig | None = None,
+    *,
+    email: str | None = None,
+    no_cache: bool = False,
+    as_json: bool = False,
+) -> UnpaywallResolver:
+    """Create a configured UnpaywallResolver honoring unpaywall.email / openalex.mailto & cache."""
+    try:
+        proj_mailto = config.sources.openalex.mailto if config is not None else None
+        uw_cfg = resolve_effective_unpaywall_email(
+            cli_email=email,
+            project_mailto=proj_mailto,
+        )
+        ttl = 0 if no_cache else (config.sync.cache_ttl_seconds if config is not None else 86400)
+        policy_name = config.policy_profile.use_case if config is not None else "academic_research"
+    except UserConfigError as exc:
+        fail_cli(str(exc), as_json=as_json, code=EXIT_VALIDATION)
+
+    cache = _resolve_standalone_cache(project_dir, "unpaywall", ttl=ttl, policy_name=policy_name)
+    return UnpaywallResolver(email=uw_cfg.email, cache=cache, cache_ttl_seconds=ttl)

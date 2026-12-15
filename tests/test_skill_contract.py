@@ -49,21 +49,23 @@ def test_skill_frontmatter_references_and_template() -> None:
 
 
 def test_skill_cli_commands_and_flags_exist() -> None:
-    """Every `get-paper <cmd> --flag` example in SKILL.md must exist on the real Typer CLI."""
-    text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
-    body = re.sub(r"^---\n.*?\n---\n", "", text, count=1, flags=re.DOTALL)
+    """Every `get-paper <cmd> --flag` example in SKILL.md and references must exist on the real Typer CLI."""
     root = typer.main.get_command(app)
     root_commands = getattr(root, "commands", {})
 
     # Extract CLI invocations from fenced bash blocks and inline backtick code spans
     snippets: list[str] = []
-    for block in re.findall(r"```bash\n(.*?)```", body, flags=re.DOTALL):
-        for line in block.splitlines():
-            line = line.strip()
-            if line.startswith("get-paper "):
-                snippets.append(line.removeprefix("get-paper ").strip())
-    for span in re.findall(r"`get-paper[ \t]+([^`]+)`", body):
-        snippets.append(span.strip())
+    md_files = [SKILL_DIR / "SKILL.md", SKILL_DIR / "references" / "arxiv-and-oa-guide.md"]
+    for md_path in md_files:
+        text = md_path.read_text(encoding="utf-8")
+        body = re.sub(r"^---\n.*?\n---\n", "", text, count=1, flags=re.DOTALL)
+        for block in re.findall(r"```bash\n(.*?)```", body, flags=re.DOTALL):
+            for line in block.splitlines():
+                line = line.strip()
+                if line.startswith("get-paper "):
+                    snippets.append(line.removeprefix("get-paper ").strip())
+        for span in re.findall(r"`get-paper[ \t]+([^`]+)`", body):
+            snippets.append(span.strip())
 
     assert len(snippets) >= 10
 

@@ -1,4 +1,4 @@
-"""Compliant multi-channel full-text fetch pipeline (Local PDF · Europe PMC · Elsevier · OA)."""
+"""Compliant multi-channel full-text fetch pipeline (Local PDF · arXiv · PMC · TDM · Unpaywall · S2 · bioRxiv · OA)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from get_paper.config import LiteratureConfig
+from get_paper.connectors.arxiv import extract_arxiv_id_from_paper, fetch_arxiv_full_text
 from get_paper.connectors.elsevier import ElsevierConnector, FullTextFetchResult
 from get_paper.connectors.fulltext import (
     EuropePMCConnector,
@@ -17,6 +18,14 @@ from get_paper.connectors.fulltext import (
     fetch_openalex_oa_url,
     resolve_local_pdf,
 )
+from get_paper.connectors.oa_cascade import (
+    BIORXIV_DOI_PREFIXES,
+    UnpaywallResolver,
+    fetch_oa_pdf_channel_full_text,
+    resolve_biorxiv_oa_pdf,
+)
+from get_paper.connectors.openalex import normalize_doi
+from get_paper.connectors.semantic_scholar import SemanticScholarConnector
 from get_paper.connectors.springer import SpringerNatureConnector
 from get_paper.connectors.wiley import WileyTDMConnector
 from get_paper.db.repository import Repository
@@ -25,11 +34,15 @@ from get_paper.scheduler.rate_limiter import QuotaExceededError
 
 VALID_FETCH_SOURCES = (
     "auto",
+    "arxiv",
     "ncbi_pmc",
     "elsevier",
     "wiley",
     "springer",
     "europe_pmc",
+    "unpaywall",
+    "s2",
+    "biorxiv",
     "oa",
     "local_pdf",
 )
@@ -157,6 +170,8 @@ def run_fetch_pipeline(
     springer: SpringerNatureConnector | None = None,
     ncbi_pmc: NCBIPMCConnector | None = None,
     europe_pmc: EuropePMCConnector | None = None,
+    unpaywall: UnpaywallResolver | None = None,
+    s2: SemanticScholarConnector | None = None,
     oa_client: Any = None,
     tier: str = "must_read",
     paper_refs: list[str] | None = None,
@@ -210,6 +225,12 @@ def run_fetch_pipeline(
     if europe_pmc is not None:
         europe_pmc.run_id = run.id
         europe_pmc.usage_callback = repo.record_api_usage
+    if unpaywall is not None:
+        unpaywall.run_id = run.id
+        unpaywall.usage_callback = repo.record_api_usage
+    if s2 is not None:
+        s2.run_id = run.id
+        s2.usage_callback = repo.record_api_usage
 
     outcome = FetchOutcome(run=run)
     papers, missing_refs = _select_target_papers(
@@ -301,6 +322,8 @@ def run_fetch_pipeline(
                 planned_channels: list[str] = []
                 if source in ("auto", "local_pdf"):
                     planned_channels.append("local_pdf")
+                if source in ("auto", "arxiv") and extract_arxiv_id_from_paper(paper):
+                    planned_channels.append("arxiv")
                 if source in ("auto", "ncbi_pmc") and ncbi_pmc is not None:
                     planned_channels.append("ncbi_pmc")
                 if source in ("auto", "europe_pmc") and europe_pmc is not None:
@@ -337,6 +360,23 @@ def run_fetch_pipeline(
                     )
                 ):
                     planned_channels.append("springer_nature")
+                if (
+                    source in ("auto", "unpaywall")
+                    and unpaywall is not None
+                    and paper.get_identifier("doi")
+                ):
+                    planned_channels.append("unpaywall")
+                if source in ("auto", "s2") and s2 is not None:
+                    planned_channels.append("semantic_scholar")
+                if (
+                    source in ("auto", "biorxiv")
+                    and paper.get_identifier("doi")
+                    and any(
+                        (normalize_doi(paper.get_identifier("doi")) or "").startswith(p)
+                        for p in BIORXIV_DOI_PREFIXES
+                    )
+                ):
+                    planned_channels.append("biorxiv")
                 if source in ("auto", "oa") and paper.is_oa and paper.oa_url:
                     planned_channels.append("openalex_oa")
                 outcome.items.append(
@@ -369,6 +409,8 @@ def run_fetch_pipeline(
                 springer=springer,
                 ncbi_pmc=ncbi_pmc,
                 europe_pmc=europe_pmc,
+                unpaywall=unpaywall,
+                s2=s2,
                 oa_client=oa_client,
                 prefer_pdf=prefer_pdf,
             )
@@ -518,7 +560,9 @@ def _resolve_single_paper(
     springer: SpringerNatureConnector | None,
     ncbi_pmc: NCBIPMCConnector | None,
     europe_pmc: EuropePMCConnector | None,
-    oa_client: Any,
+    unpaywall: UnpaywallResolver | None = None,
+    s2: SemanticScholarConnector | None = None,
+    oa_client: Any = None,
     prefer_pdf: bool = False,
 ) -> FullTextFetchResult:
     """Attempt compliant retrieval channels in priority order and preserve best diagnostic status."""
@@ -540,6 +584,19 @@ def _resolve_single_paper(
         if source == "local_pdf" or explicit_pdf is not None:
             return res_pdf
         attempts.append(res_pdf)
+
+    # 1a. Direct arXiv HTML5 (zero PDF parsing) or arXiv OA PDF (fast, reliable, zero bot walls)
+    if source in ("auto", "arxiv"):
+        has_arxiv = extract_arxiv_id_from_paper(paper) is not None
+        if source == "arxiv" or has_arxiv:
+            res_ax = fetch_arxiv_full_text(paper, client=oa_client, prefer_pdf=prefer_pdf)
+            if res_ax.discovered_identifiers:
+                discovered_ids.update(res_ax.discovered_identifiers)
+            if res_ax.status == "fetched":
+                return res_ax
+            if source == "arxiv":
+                return res_ax
+            attempts.append(res_ax)
 
     # 1b. When `--prefer-pdf` is requested, try direct PDF channels (Wiley TDM / OA PDF) before XML-only channels
     wiley_attempted_early = False
@@ -744,6 +801,118 @@ def _resolve_single_paper(
                 if source == "springer":
                     return res_sp
                 attempts.append(res_sp)
+
+    # 3d. Unpaywall legal OA PDF discovery (repositories prioritized over publisher landings)
+    if source in ("auto", "unpaywall") and unpaywall is not None:
+        doi_uw = normalize_doi(paper.get_identifier("doi"))
+        if doi_uw:
+            try:
+                uw_hit = unpaywall.lookup(doi_uw)
+            except Exception:
+                uw_hit = None
+            uw_urls = (uw_hit.pdf_urls + uw_hit.landing_urls[:2]) if uw_hit else []
+            if uw_urls:
+                res_uw = fetch_oa_pdf_channel_full_text(
+                    urls=uw_urls,
+                    source_name="unpaywall",
+                    abstract_backfill=best_abstract,
+                    discovered_identifiers=discovered_ids,
+                    client=oa_client,
+                )
+                if res_uw.status == "fetched":
+                    return res_uw
+                if source == "unpaywall":
+                    return res_uw
+                attempts.append(res_uw)
+            elif source == "unpaywall":
+                return FullTextFetchResult(
+                    status="not_found",
+                    source="unpaywall",
+                    access_type="none",
+                    abstract_backfill=best_abstract,
+                    discovered_identifiers=discovered_ids,
+                    entitlement_note="No Open Access PDF location listed in Unpaywall.",
+                )
+        elif source == "unpaywall":
+            return FullTextFetchResult(
+                status="not_found",
+                source="unpaywall",
+                access_type="none",
+                abstract_backfill=best_abstract,
+                entitlement_note="Paper has no DOI for Unpaywall lookup.",
+            )
+
+    # 3e. Semantic Scholar legal OA PDF (`openAccessPdf.url`)
+    if source in ("auto", "s2") and s2 is not None:
+        try:
+            s2_pdf_url, s2_abs, s2_ids = s2.lookup_oa_pdf_url(paper)
+        except Exception:
+            s2_pdf_url, s2_abs, s2_ids = None, None, {}
+        if s2_abs and not best_abstract:
+            best_abstract = s2_abs
+        if s2_ids:
+            discovered_ids.update(s2_ids)
+        if s2_pdf_url:
+            res_s2 = fetch_oa_pdf_channel_full_text(
+                urls=[s2_pdf_url],
+                source_name="semantic_scholar",
+                abstract_backfill=best_abstract,
+                discovered_identifiers=discovered_ids,
+                client=oa_client,
+            )
+            if res_s2.status == "fetched":
+                return res_s2
+            if source == "s2":
+                return res_s2
+            attempts.append(res_s2)
+        elif source == "s2":
+            return FullTextFetchResult(
+                status="not_found",
+                source="semantic_scholar",
+                access_type="none",
+                abstract_backfill=best_abstract,
+                discovered_identifiers=discovered_ids,
+                entitlement_note="No Open Access PDF URL returned by Semantic Scholar.",
+            )
+
+    # 3f. bioRxiv / medRxiv direct versioned OA PDF (`10.1101/`, `10.64898/`)
+    if source in ("auto", "biorxiv"):
+        doi_bio = normalize_doi(paper.get_identifier("doi"))
+        if doi_bio and any(doi_bio.startswith(p) for p in BIORXIV_DOI_PREFIXES):
+            import httpx as _httpx
+
+            owns_bio_client = oa_client is None
+            bio_client = oa_client or _httpx.Client(timeout=20.0, follow_redirects=True)
+            try:
+                bio_url, server_name, bio_abs = resolve_biorxiv_oa_pdf(doi_bio, client=bio_client)
+            except Exception:
+                bio_url, server_name, bio_abs = None, "biorxiv", None
+            finally:
+                if owns_bio_client:
+                    bio_client.close()
+            if bio_abs and not best_abstract:
+                best_abstract = bio_abs
+            if bio_url:
+                res_bio = fetch_oa_pdf_channel_full_text(
+                    urls=[bio_url],
+                    source_name=server_name or "biorxiv",
+                    abstract_backfill=best_abstract,
+                    discovered_identifiers=discovered_ids,
+                    client=oa_client,
+                )
+                if res_bio.status == "fetched":
+                    return res_bio
+                if source == "biorxiv":
+                    return res_bio
+                attempts.append(res_bio)
+        elif source == "biorxiv":
+            return FullTextFetchResult(
+                status="not_found",
+                source="biorxiv",
+                access_type="none",
+                abstract_backfill=best_abstract,
+                entitlement_note="Paper DOI is not a bioRxiv / medRxiv preprint DOI.",
+            )
 
     # 4. OpenAlex OA URL (PDF or clean OA HTML)
     if source in ("auto", "oa") and not oa_attempted_early:

@@ -17,10 +17,14 @@ from get_paper.cli.common import (
     fail_cli,
     load_project_config,
     make_pubmed_connector,
+    make_s2_connector,
+    make_unpaywall_resolver,
 )
 from get_paper.connectors.elsevier import ElsevierConnector
 from get_paper.connectors.fulltext import EuropePMCConnector, NCBIPMCConnector
+from get_paper.connectors.oa_cascade import UnpaywallResolver
 from get_paper.connectors.pubmed import PubMedConnector
+from get_paper.connectors.semantic_scholar import SemanticScholarConnector
 from get_paper.connectors.springer import SpringerNatureConnector
 from get_paper.connectors.wiley import WileyTDMConnector
 from get_paper.db.repository import Repository
@@ -72,7 +76,10 @@ def fetch_command(
         "auto",
         "--source",
         "-s",
-        help="Full-text channel: auto | ncbi_pmc | elsevier | wiley | springer | europe_pmc | oa | local_pdf.",
+        help=(
+            "Full-text channel: auto | arxiv | ncbi_pmc | elsevier | wiley | springer | "
+            "europe_pmc | unpaywall | s2 | biorxiv | oa | local_pdf."
+        ),
     ),
     limit: int = typer.Option(
         20,
@@ -174,6 +181,16 @@ def fetch_command(
     epmc_conn: EuropePMCConnector | None = (
         EuropePMCConnector() if source in ("auto", "europe_pmc") else None
     )
+    unpaywall_res: UnpaywallResolver | None = (
+        make_unpaywall_resolver(resolved_dir, config, as_json=json_output)
+        if source in ("auto", "unpaywall")
+        else None
+    )
+    s2_conn: SemanticScholarConnector | None = (
+        make_s2_connector(resolved_dir, config, as_json=json_output)
+        if source in ("auto", "s2")
+        else None
+    )
 
     try:
         with Repository.for_project(resolved_dir) as repo:
@@ -186,6 +203,8 @@ def fetch_command(
                 springer=springer_conn,
                 ncbi_pmc=ncbi_pmc_conn,
                 europe_pmc=epmc_conn,
+                unpaywall=unpaywall_res,
+                s2=s2_conn,
                 tier=tier,
                 paper_refs=paper,
                 explicit_pdf=pdf,
@@ -211,6 +230,10 @@ def fetch_command(
             pubmed_conn.close()
         if epmc_conn is not None:
             epmc_conn.close()
+        if unpaywall_res is not None:
+            unpaywall_res.close()
+        if s2_conn is not None:
+            s2_conn.close()
 
     payload = {
         "ok": outcome.run.status == "succeeded",

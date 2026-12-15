@@ -140,11 +140,28 @@ class Repository:
 
         doi_norm = re.sub(r"^https?://(dx\.)?doi\.org/", "", cleaned, flags=re.IGNORECASE).lower()
         pmid_norm = re.sub(r"^pmid:\s*", "", cleaned, flags=re.IGNORECASE).strip()
+        arxiv_norm = re.sub(
+            r"^(?:https?://(?:export\.|browse\.)?arxiv\.org/(?:abs|pdf|html)/|arxiv:\s*|10\.48550/arxiv\.)",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+        arxiv_norm = re.sub(r"(?:v\d+)?(?:\.pdf)?$", "", arxiv_norm, flags=re.IGNORECASE).strip("/")
+        pmcid_match = re.fullmatch(
+            r"(?:https?://(?:www\.|pmc\.)?ncbi\.nlm\.nih\.gov/(?:pmc/)?articles/)?(?:pmc)?(\d+)/?",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        pmcid_norm = f"PMC{pmcid_match.group(1)}" if pmcid_match else ""
         for id_type, val in (
             ("doi", doi_norm),
             ("openalex_id", cleaned.removeprefix("https://openalex.org/")),
             ("pmid", pmid_norm),
+            ("arxiv_id", arxiv_norm),
+            ("pmcid", pmcid_norm),
         ):
+            if not val:
+                continue
             pid = self.find_paper_id_by_identifier(id_type, val)
             if pid:
                 return self.get_paper(pid)

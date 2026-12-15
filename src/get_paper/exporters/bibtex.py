@@ -56,6 +56,19 @@ def format_bibtex_entry(paper: PaperRecord) -> str:
     elif paper.oa_url:
         fields.append(("url", paper.oa_url))
 
+    arxiv_id = paper.get_identifier("arxiv_id")
+    if arxiv_id:
+        fields.append(("eprint", arxiv_id))
+        fields.append(("archivePrefix", "arXiv"))
+
+    pmid = paper.get_identifier("pmid")
+    if pmid:
+        fields.append(("pmid", pmid))
+
+    pmcid = paper.get_identifier("pmcid")
+    if pmcid:
+        fields.append(("pmcid", pmcid))
+
     oa_id = paper.get_identifier("openalex_id")
     if oa_id:
         fields.append(("note", f"OpenAlex: {oa_id}"))

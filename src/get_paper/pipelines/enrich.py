@@ -21,6 +21,11 @@ import httpx
 
 from get_paper import __version__
 from get_paper.config import LiteratureConfig
+from get_paper.connectors.arxiv import (
+    ARXIV_API_URL,
+    extract_arxiv_id_from_paper,
+    parse_arxiv_atom,
+)
 from get_paper.connectors.elsevier import NON_ELSEVIER_PREPRINT_PREFIXES
 from get_paper.connectors.fulltext import EUROPE_PMC_BASE_URL
 from get_paper.connectors.openalex import normalize_doi, normalize_pmcid
@@ -269,6 +274,44 @@ def run_enrich_pipeline(
                     latest = coll[-1]
                     if _apply_abstract(p, latest.get("abstract"), f"{server}_api_backfill"):
                         break
+
+        still_missing = [p for p in still_missing if not (p.abstract and p.abstract.strip())]
+
+        # ------------------------------------------------------------------
+        # Step 3b: arXiv Atom batch `id_list` backfill (`arxiv_id` / `10.48550/arXiv.*`)
+        # ------------------------------------------------------------------
+        arxiv_targets: dict[str, list[PaperRecord]] = {}
+        for p in list(still_missing):
+            aid = extract_arxiv_id_from_paper(p)
+            if aid:
+                arxiv_targets.setdefault(aid, []).append(p)
+        if arxiv_targets:
+            ax_ids = list(arxiv_targets.keys())
+            ax_limiter = TokenBucketRateLimiter(0.34)
+            for idx in range(0, len(ax_ids), 50):
+                chunk = ax_ids[idx : idx + 50]
+                ax_limiter.acquire()
+                try:
+                    resp = client.get(
+                        ARXIV_API_URL,
+                        params={
+                            "id_list": ",".join(chunk),
+                            "start": "0",
+                            "max_results": str(len(chunk)),
+                        },
+                        timeout=15.0,
+                    )
+                    _record_usage("arxiv_enrich")
+                except httpx.HTTPError:
+                    continue
+                if resp.status_code != 200:
+                    continue
+                parsed_ax, _ = parse_arxiv_atom(resp.text)
+                for rec in parsed_ax:
+                    aid_key = str(rec.get("arxiv_id") or "")
+                    for p in arxiv_targets.get(aid_key, []):
+                        _apply_abstract(p, rec.get("abstract"), "arxiv_api_backfill")
+                        _apply_id(p, "arxiv_id", aid_key, "arxiv")
 
         still_missing = [p for p in still_missing if not (p.abstract and p.abstract.strip())]
 

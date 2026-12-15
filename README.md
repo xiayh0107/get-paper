@@ -1,10 +1,10 @@
-# get-paper — Literature as Code (OpenAlex + PubMed CLI & Agent Skill)
+# get-paper — Literature as Code (OpenAlex · PubMed · arXiv · Semantic Scholar CLI & Agent Skill)
 
 [![CI](https://github.com/xiayh0107/get-paper/actions/workflows/ci.yml/badge.svg)](https://github.com/xiayh0107/get-paper/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-**`get-paper`** (short alias: `litp`) implements the **Literature as Code** architecture: turn a declarative `literature.yml` research intent into an executable, auditable, Git-versioned literature repository powered by **OpenAlex**, **SQLite**, a **zero-LLM-key deterministic CLI**, and a **cross-agent Skill**.
+**`get-paper`** (short alias: `litp`) implements **Literature as Code** plus **zero-workspace one-shot paper retrieval**: search across **OpenAlex**, **PubMed**, **arXiv**, and **Semantic Scholar**, download verified legal OA PDFs (via **arXiv → Unpaywall → PMC OA → Semantic Scholar → bioRxiv/medRxiv → OpenAlex OA**) + `meta.json` + BibTeX, or turn a declarative `literature.yml` into an auditable, Git-versioned systematic review repository backed by **SQLite**, a **zero-LLM-key deterministic CLI**, and a **cross-agent Skill**.
 
 > Design & architecture docs: see [docs/README.md](./docs/README.md) (`01`–`07`).
 
@@ -12,8 +12,8 @@
 
 ## Why Deterministic CLI + Lightweight Skill?
 
-- **Deterministic Python CLI**: Owns OpenAlex & NCBI PubMed E-utilities retrieval (including MeSH/PICO queries and PMID lookup), inverted-index/XML abstract parsing, Polite Pool & NCBI rate limiting, policy-aware SHA-256 disk caching, 5-tier cross-source deduplication, SQLite `Run` audit trails, multi-signal BM25 reading queues, compliant full-text retrieval (Local PDFs, Europe PMC, Elsevier ScienceDirect, Wiley TDM, Springer Nature JATS, OA), 50-ID batch citation graph expansion (`.graphml`), BibTeX export, JSON Schema validation, external bibliography fabrication audits (`review refs`), and numerical claim verification (`review claim`) — with **zero LLM API keys required**.
-- **Publishable Agent Skill (`skills/get-paper/`)**: Guides Antigravity, Claude Code, Codex, or Cursor through **Plan → Execute → Interpret → Calibrate**, using the host Agent's own intelligence for semantic extraction while the CLI enforces schema validation, anti-hallucination guardrails, and `reviewed_by_human` persistence.
+- **Deterministic Python CLI**: Owns multi-source retrieval (**OpenAlex**, **NCBI PubMed** MeSH/PICO, **arXiv** Atom API with categories/authors/date windows, **Semantic Scholar**), zero-workspace one-shot download (`get-paper grab`: legal OA PDF + optional arXiv LaTeX source + `meta.json` + BibTeX, zero downstream PDF parsing), universal identifier/title lookup (`lookup` / `add`), polite rate limiting, policy-aware SHA-256 disk caching, 5-tier cross-source deduplication, SQLite `Run` audit trails, multi-signal BM25 reading queues, compliant full-text retrieval (Local PDFs, arXiv HTML/PDF, NCBI/Europe PMC JATS, Elsevier/Wiley/Springer TDM, Unpaywall, S2, bioRxiv, OA), 50-ID batch citation graph expansion (`.graphml`), BibTeX export, JSON Schema validation, external bibliography fabrication audits (`review refs`), numerical claim verification (`review claim`), and multi-source incremental monitoring (`watch`) — with **zero LLM API keys required**.
+- **Publishable Agent Skill (`skills/get-paper/`)**: Guides Antigravity, Claude Code, Codex, or Cursor with an upfront **Intent Router** (Quick Grab · Lookup/Verify · Multi-Source Search · Full Review Workspace · Topic Monitor) while the CLI enforces schema validation, anti-hallucination guardrails, and `reviewed_by_human` persistence.
 
 ---
 
@@ -41,6 +41,9 @@ get-paper config set openalex.mailto "you@university.edu"
 get-paper config set openalex.api_key
 # Optional: PubMed E-utilities free key (raises NCBI limit from 3 to 10 req/s)
 get-paper config set ncbi.api_key
+# Optional: Semantic Scholar API key (raises limit from 1 to 5 req/s) & Unpaywall email (defaults to openalex.mailto)
+get-paper config set s2.api_key
+get-paper config set unpaywall.email "you@university.edu"
 # Optional: institutional full-text TDM credentials (campus IP or insttoken)
 get-paper config set elsevier.api_key
 # get-paper config set elsevier.insttoken   # only needed off-campus
@@ -78,7 +81,28 @@ npx skills add xiayh0107/get-paper -g
 
 ---
 
-## 7-Step Quickstart
+## Quick Grab (Zero Workspace Required)
+
+Download verified legal OA PDFs + `meta.json` + `references.bib` immediately without initializing a project (strictly legal OA cascade: arXiv → Unpaywall → PMC OA → Semantic Scholar → bioRxiv/medRxiv → OpenAlex OA; zero downstream PDF parsing):
+
+```bash
+# By arXiv ID, DOI, PMID, PMCID, or OpenAlex ID (optional --include-latex for arXiv source)
+get-paper grab 1706.03762 10.1038/s41586-021-03819-2 --out ./papers
+get-paper grab 1706.03762 --include-latex --out ./papers
+
+# By exact/near-exact paper title
+get-paper grab --title "Attention Is All You Need" --out ./papers
+
+# Search & batch download recent arXiv / OpenAlex / PubMed / Semantic Scholar papers
+get-paper grab --query "quantum machine learning" --source arxiv --category quant-ph --sort submitted --limit 10 --out ./papers
+
+# Universal verified lookup (PMID, DOI, arXiv ID, PMCID, OpenAlex ID, or --title)
+get-paper lookup 1706.03762 37292480 --format bibtex
+```
+
+---
+
+## 7-Step Review Workspace Quickstart
 
 ```bash
 # 1. Initialize a Git-versioned research workspace

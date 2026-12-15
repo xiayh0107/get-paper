@@ -20,7 +20,9 @@ from get_paper.user_config import (
     resolve_effective_elsevier_auth,
     resolve_effective_ncbi_auth,
     resolve_effective_openalex_auth,
+    resolve_effective_s2_auth,
     resolve_effective_springer_auth,
+    resolve_effective_unpaywall_email,
     resolve_effective_wiley_auth,
     set_user_config_value,
     unset_user_config_value,
@@ -118,6 +120,12 @@ def config_init(
     )
     console.print(
         '    get-paper config set browser.app "Google Chrome"  # preferred browser for entitlement gaps'
+    )
+    console.print(
+        "    get-paper config set s2.api_key         # optional Semantic Scholar API key (5 req/s)"
+    )
+    console.print(
+        '    get-paper config set unpaywall.email "you@institution.edu"  # defaults to openalex.mailto'
     )
 
 
@@ -267,6 +275,15 @@ def config_show(
         user_config=user_cfg,
         config_path=target,
     )
+    eff_s2 = resolve_effective_s2_auth(
+        user_config=user_cfg,
+        config_path=target,
+    )
+    eff_unpaywall = resolve_effective_unpaywall_email(
+        project_mailto=proj_mailto,
+        user_config=user_cfg,
+        config_path=target,
+    )
 
     stored_key = user_cfg.openalex.api_key if reveal else mask_secret(user_cfg.openalex.api_key)
     eff_key = eff.api_key if reveal else mask_secret(eff.api_key)
@@ -286,6 +303,8 @@ def config_show(
     eff_sp_tdm = eff_springer.tdm_api_key if reveal else mask_secret(eff_springer.tdm_api_key)
     stored_ncbi_key = user_cfg.ncbi.api_key if reveal else mask_secret(user_cfg.ncbi.api_key)
     eff_ncbi_key = eff_ncbi.api_key if reveal else mask_secret(eff_ncbi.api_key)
+    stored_s2_key = user_cfg.s2.api_key if reveal else mask_secret(user_cfg.s2.api_key)
+    eff_s2_key = eff_s2.api_key if reveal else mask_secret(eff_s2.api_key)
 
     perm_warn = (
         eff.permission_warning
@@ -293,6 +312,7 @@ def config_show(
         or eff_wiley.permission_warning
         or eff_springer.permission_warning
         or eff_ncbi.permission_warning
+        or eff_s2.permission_warning
     )
 
     payload = {
@@ -338,6 +358,14 @@ def config_show(
                 "mode": user_cfg.browser.mode,
                 "app": user_cfg.browser.app,
                 "downloads_dir": user_cfg.browser.downloads_dir,
+            },
+            "s2": {
+                "api_key": stored_s2_key,
+                "api_key_set": bool(user_cfg.s2.api_key),
+                "requests_per_second": user_cfg.s2.requests_per_second,
+            },
+            "unpaywall": {
+                "email": user_cfg.unpaywall.email,
             },
         },
         "effective": {
@@ -396,6 +424,17 @@ def config_show(
                 "app_source": eff_browser.app_source,
                 "downloads_dir": eff_browser.downloads_dir,
                 "downloads_dir_source": eff_browser.downloads_dir_source,
+            },
+            "s2": {
+                "api_key": eff_s2_key,
+                "api_key_set": bool(eff_s2.api_key),
+                "api_key_source": eff_s2.api_key_source,
+                "requests_per_second": eff_s2.requests_per_second,
+                "requests_per_second_source": eff_s2.requests_per_second_source,
+            },
+            "unpaywall": {
+                "email": eff_unpaywall.email,
+                "email_source": eff_unpaywall.email_source,
             },
         },
     }
@@ -535,5 +574,25 @@ def config_show(
         eff_browser.downloads_dir or "(unset)",
         eff_browser.downloads_dir_source,
         user_cfg.browser.downloads_dir or "(unset)",
+    )
+    table.add_row(
+        "s2.api_key",
+        eff_s2_key or "(unset)",
+        eff_s2.api_key_source,
+        stored_s2_key or "(unset)",
+    )
+    table.add_row(
+        "s2.requests_per_second",
+        str(eff_s2.requests_per_second),
+        eff_s2.requests_per_second_source,
+        str(user_cfg.s2.requests_per_second)
+        if user_cfg.s2.requests_per_second is not None
+        else "(unset)",
+    )
+    table.add_row(
+        "unpaywall.email",
+        eff_unpaywall.email or "(unset)",
+        eff_unpaywall.email_source,
+        user_cfg.unpaywall.email or "(unset)",
     )
     console.print(table)
