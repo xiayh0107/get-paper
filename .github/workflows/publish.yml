@@ -42,7 +42,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/get-paper
+      url: https://pypi.org/p/get-paper-cli
     permissions:
       id-token: write
     steps:

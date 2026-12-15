@@ -3,8 +3,8 @@ requires = ["hatchling>=1.26.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "get-paper"
-version = "0.2.0"
+name = "get-paper-cli"
+version = "0.2.1"
 description = "Literature as Code: OpenAlex-first deterministic CLI and publishable Agent Skill for auditable literature workflows."
 readme = "README.md"
 license = "MIT"

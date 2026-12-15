@@ -23,11 +23,11 @@
 
 ```bash
 # Recommended (uv)
-uv tool install get-paper
+uv tool install get-paper-cli
 
 # Or pipx / pip
-pipx install get-paper
-# pip install get-paper
+pipx install get-paper-cli
+# pip install get-paper-cli
 ```
 
 Set your OpenAlex credentials and email once in the private XDG user config (`~/.config/get-paper/config.toml`, `chmod 600` — kept strictly outside Git and `~/.zshrc`):

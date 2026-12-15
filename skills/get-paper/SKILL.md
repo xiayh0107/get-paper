@@ -45,7 +45,7 @@ Choose the right workflow immediately instead of forcing a full review workspace
    ```bash
    get-paper --version
    ```
-   If missing, install via `uv tool install get-paper` (or run from repo via `uv run get-paper`).
+   If missing, install via `uv tool install get-paper-cli` (or run from repo via `uv run get-paper`).
 2. Check configured credentials and browser preference in `~/.config/get-paper/config.toml`
    (`chmod 600` — strictly outside Git and `~/.zshrc`):
    ```bash

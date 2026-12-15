@@ -52,8 +52,8 @@ wheels = [
 ]
 
 [[package]]
-name = "get-paper"
-version = "0.2.0"
+name = "get-paper-cli"
+version = "0.2.1"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
