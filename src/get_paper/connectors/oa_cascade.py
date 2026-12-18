@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import hashlib
 import html
+import os
 import re
+import secrets
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -29,8 +32,9 @@ from get_paper.connectors.fulltext import (
 )
 from get_paper.connectors.openalex import normalize_doi, normalize_pmcid
 from get_paper.connectors.semantic_scholar import SemanticScholarConnector
-from get_paper.connectors.verification import detect_challenge
+from get_paper.connectors.verification import TRANSIENT_HTTP_STATUSES, detect_challenge
 from get_paper.models import ApiUsageRecord, PaperRecord
+from get_paper.redact import atomic_write_bytes, redact_url
 from get_paper.scheduler.cache import PolicyAwareCache
 from get_paper.scheduler.rate_limiter import TokenBucketRateLimiter
 
@@ -39,7 +43,15 @@ PMC_OA_SERVICE_URL = "https://www.ncbi.nlm.nih.gov/pmc/utils/oa/oa.fcgi"
 EUROPE_PMC_PDF_RENDER_URL = "https://europepmc.org/backend/ptpmcrender.fcgi"
 BIORXIV_DOI_PREFIXES = ("10.1101/", "10.64898/")
 
+#: Browser-compatible UA used selectively for publisher OA endpoints (e.g. Nature OA direct PDFs).
+BROWSER_LIKE_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
 _DEFAULT_UNPAYWALL_EMAIL = "get-paper@users.noreply.github.com"
+_STREAM_CHUNK_BYTES = 65536
+_SMALL_HTML_CUTOFF_BYTES = 65536
 
 
 @dataclass
@@ -189,15 +201,59 @@ class UnpaywallResolver:
         )
 
 
-def resolve_biorxiv_oa_pdf(
+@dataclass(frozen=True)
+class BiorxivDetails:
+    """Resolved bioRxiv / medRxiv metadata from official `api.biorxiv.org`."""
+
+    pdf_url: str | None = None
+    server: str | None = None
+    abstract: str | None = None
+    version: str | None = None
+    published_doi: str | None = None
+
+
+def publisher_request_headers(url: str) -> dict[str, str] | None:
+    """Return polite publisher-specific headers (e.g. Nature OA UA + article Referer)."""
+    try:
+        parsed = urlsplit(url)
+    except Exception:
+        return None
+    host = parsed.netloc.lower()
+    if host.endswith("nature.com") and parsed.path.lower().startswith("/articles/"):
+        article_path = re.sub(r"\.pdf$", "", parsed.path, flags=re.IGNORECASE)
+        return {
+            "User-Agent": BROWSER_LIKE_USER_AGENT,
+            "Referer": f"https://{parsed.netloc}{article_path}",
+            "Accept": "application/pdf, */*;q=0.8",
+        }
+    if host.endswith(("springernature.com", "els-cdn.com", "cell.com")):
+        return {
+            "User-Agent": BROWSER_LIKE_USER_AGENT,
+            "Accept": "*/*",
+        }
+    return None
+
+
+def nature_oa_pdf_url_for_doi(doi: str | None) -> str | None:
+    """Return the official Nature Portfolio direct PDF URL for `10.1038/` DOIs."""
+    norm = normalize_doi(doi)
+    if not norm or not norm.startswith("10.1038/"):
+        return None
+    suffix = norm.split("/", 1)[1].strip()
+    if not suffix:
+        return None
+    return f"https://www.nature.com/articles/{suffix}.pdf"
+
+
+def resolve_biorxiv_details(
     doi: str,
     *,
     client: httpx.Client,
-) -> tuple[str | None, str | None, str | None]:
-    """Resolve latest versioned bioRxiv / medRxiv OA PDF URL `(pdf_url, server, abstract)`."""
+) -> BiorxivDetails:
+    """Resolve latest versioned bioRxiv / medRxiv PDF URL, abstract, and published journal DOI."""
     norm = normalize_doi(doi)
     if not norm or not any(norm.startswith(p) for p in BIORXIV_DOI_PREFIXES):
-        return None, None, None
+        return BiorxivDetails()
 
     for server in ("biorxiv", "medrxiv"):
         try:
@@ -217,9 +273,35 @@ def resolve_biorxiv_oa_pdf(
             latest = coll[-1]
             ver = str(latest.get("version") or "1").strip()
             abstract = str(latest.get("abstract") or "").strip() or None
-            return f"https://www.{server}.org/content/{norm}v{ver}.full.pdf", server, abstract
+            raw_pub = str(latest.get("published") or "").strip()
+            published_doi = (
+                normalize_doi(raw_pub)
+                if raw_pub and raw_pub.upper() not in ("NA", "N/A", "NONE")
+                else None
+            )
+            return BiorxivDetails(
+                pdf_url=f"https://www.{server}.org/content/{norm}v{ver}.full.pdf",
+                server=server,
+                abstract=abstract,
+                version=ver,
+                published_doi=published_doi,
+            )
 
-    return f"https://www.biorxiv.org/content/{norm}v1.full.pdf", "biorxiv", None
+    return BiorxivDetails(
+        pdf_url=f"https://www.biorxiv.org/content/{norm}v1.full.pdf",
+        server="biorxiv",
+        version="1",
+    )
+
+
+def resolve_biorxiv_oa_pdf(
+    doi: str,
+    *,
+    client: httpx.Client,
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve latest versioned bioRxiv / medRxiv OA PDF URL `(pdf_url, server, abstract)`."""
+    details = resolve_biorxiv_details(doi, client=client)
+    return details.pdf_url, details.server, details.abstract
 
 
 def resolve_pmc_oa_pdf_urls(pmcid: str, *, client: httpx.Client) -> list[str]:
@@ -266,6 +348,274 @@ def _extract_citation_pdf_url(html_text: str) -> str | None:
     return cand if cand.startswith(("http://", "https://")) else None
 
 
+@dataclass(frozen=True)
+class StreamDownloadResult:
+    """Outcome of a streaming, range-resumable, atomically committed file download."""
+
+    ok: bool
+    status: str  # downloaded | blocked | not_found | failed | html_rejected | too_large
+    path: Path | None = None
+    final_url: str = ""
+    size_bytes: int = 0
+    sha256: str = ""
+    content_type: str = ""
+    content_disposition: str = ""
+    http_status: int | None = None
+    note: str = ""
+    is_blocked: bool = False
+
+
+def _looks_like_small_html_file(path: Path) -> bool:
+    try:
+        sz = path.stat().st_size
+        if sz == 0 or sz >= _SMALL_HTML_CUTOFF_BYTES:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(64).lstrip()
+    except OSError:
+        return False
+    low = head.lower()
+    return low.startswith((b"<!doctype html", b"<html", b"<head", b"<?xml", b"\xef\xbb\xbf<")) or (
+        head[:1] == b"<" and b"<html" in low
+    )
+
+
+def download_stream_to_file(
+    url: str,
+    dest_path: Path,
+    *,
+    client: httpx.Client,
+    headers: dict[str, str] | None = None,
+    max_bytes: int = MAX_OA_DOWNLOAD_BYTES,
+    max_attempts: int = 3,
+    allow_range_resume: bool = True,
+    require_pdf: bool = False,
+    reject_html: bool = True,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> StreamDownloadResult:
+    """Stream `url` to `dest_path` with HTTP `Range` resume, size cap, and atomic rename."""
+    wait = sleep_fn or time.sleep
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest_path.parent / f".{dest_path.name}.part-{os.getpid()}-{secrets.token_hex(3)}"
+    base_headers = dict(publisher_request_headers(url) or {})
+    if headers:
+        base_headers.update(headers)
+
+    def _cleanup_part() -> None:
+        try:
+            if part_path.exists():
+                part_path.unlink()
+        except OSError:
+            pass
+
+    last_note = f"Download failed for {redact_url(url)}"
+    last_url = redact_url(url)
+    last_status: int | None = None
+
+    for attempt in range(1, max(1, max_attempts) + 1):
+        have = part_path.stat().st_size if part_path.exists() else 0
+        if have > 0 and _looks_like_small_html_file(part_path):
+            _cleanup_part()
+            have = 0
+
+        req_headers = dict(base_headers)
+        if allow_range_resume and have > 0:
+            req_headers["Range"] = f"bytes={have}-"
+
+        try:
+            with client.stream("GET", url, headers=req_headers or None) as resp:
+                last_url = redact_url(str(resp.url))
+                last_status = resp.status_code
+                ctype = (resp.headers.get("content-type") or "").lower()
+                cdisp = resp.headers.get("content-disposition") or ""
+
+                if resp.status_code in TRANSIENT_HTTP_STATUSES and attempt < max_attempts:
+                    wait(min(0.5 * (2 ** (attempt - 1)), 4.0))
+                    continue
+
+                if resp.status_code in (401, 403, 406, 451):
+                    _cleanup_part()
+                    sample = resp.read()[:6000].decode("utf-8", errors="replace")
+                    verdict = detect_challenge(
+                        url=last_url, body_sample=sample, http_status=resp.status_code
+                    )
+                    note = (
+                        f"HTTP {resp.status_code} (verification wall `{verdict.marker}`)"
+                        if verdict.is_bot_check
+                        else f"HTTP {resp.status_code} (access denied / requires institutional login)"
+                    )
+                    return StreamDownloadResult(
+                        ok=False,
+                        status="blocked",
+                        final_url=last_url,
+                        http_status=resp.status_code,
+                        content_type=ctype,
+                        note=note,
+                        is_blocked=True,
+                    )
+
+                if resp.status_code == 404:
+                    _cleanup_part()
+                    is_nature = "nature.com" in urlsplit(url).netloc.lower()
+                    note = (
+                        "Nature HTTP 404 (subscription-only / non-OA article)"
+                        if is_nature
+                        else f"HTTP 404 from {last_url}"
+                    )
+                    return StreamDownloadResult(
+                        ok=False,
+                        status="not_found",
+                        final_url=last_url,
+                        http_status=404,
+                        content_type=ctype,
+                        note=note,
+                        is_blocked=False,
+                    )
+
+                if resp.status_code not in (200, 206):
+                    _cleanup_part()
+                    return StreamDownloadResult(
+                        ok=False,
+                        status="failed",
+                        final_url=last_url,
+                        http_status=resp.status_code,
+                        content_type=ctype,
+                        note=f"HTTP {resp.status_code} from {last_url}",
+                        is_blocked=False,
+                    )
+
+                # Reset partial file if server ignored Range and returned 200
+                mode = "ab" if (have > 0 and resp.status_code == 206) else "wb"
+                if mode == "wb":
+                    have = 0
+
+                cl_raw = resp.headers.get("content-length")
+                expected_total = (int(cl_raw) + have) if (cl_raw and cl_raw.isdigit()) else 0
+                if expected_total > max_bytes:
+                    _cleanup_part()
+                    return StreamDownloadResult(
+                        ok=False,
+                        status="too_large",
+                        final_url=last_url,
+                        http_status=resp.status_code,
+                        content_type=ctype,
+                        note=f"Download exceeded {max_bytes // (1024 * 1024)} MB safety limit.",
+                    )
+
+                written = have
+                with part_path.open(mode) as fh:
+                    for chunk in resp.iter_bytes(chunk_size=_STREAM_CHUNK_BYTES):
+                        if not chunk:
+                            continue
+                        written += len(chunk)
+                        if written > max_bytes:
+                            fh.close()
+                            _cleanup_part()
+                            return StreamDownloadResult(
+                                ok=False,
+                                status="too_large",
+                                final_url=last_url,
+                                http_status=resp.status_code,
+                                content_type=ctype,
+                                note=f"Download exceeded {max_bytes // (1024 * 1024)} MB safety limit.",
+                            )
+                        fh.write(chunk)
+
+                # If Content-Length advertised more bytes and we got truncated, retry with Range
+                if expected_total > 0 and written < expected_total and attempt < max_attempts:
+                    last_note = f"Partial download ({written}/{expected_total} bytes); resuming."
+                    wait(min(0.5 * attempt, 3.0))
+                    continue
+
+                if written == 0:
+                    _cleanup_part()
+                    return StreamDownloadResult(
+                        ok=False,
+                        status="failed",
+                        final_url=last_url,
+                        http_status=resp.status_code,
+                        content_type=ctype,
+                        note="Server returned empty body.",
+                    )
+
+                head = b""
+                with part_path.open("rb") as fh:
+                    head = fh.read(64)
+
+                if require_pdf and head[:5] != b"%PDF-":
+                    _cleanup_part()
+                    return StreamDownloadResult(
+                        ok=False,
+                        status="html_rejected",
+                        final_url=last_url,
+                        http_status=resp.status_code,
+                        content_type=ctype,
+                        note=f"URL did not return a PDF binary (content-type: {ctype or 'unknown'}).",
+                    )
+
+                if reject_html and (
+                    "text/html" in ctype
+                    or "application/xhtml" in ctype
+                    or _looks_like_small_html_file(part_path)
+                ):
+                    _cleanup_part()
+                    return StreamDownloadResult(
+                        ok=False,
+                        status="html_rejected",
+                        final_url=last_url,
+                        http_status=resp.status_code,
+                        content_type=ctype,
+                        note=f"Rejected HTML/interstitial response (content-type: {ctype or 'unknown'}).",
+                    )
+
+                digest = hashlib.sha256()
+                with part_path.open("rb") as fh:
+                    while True:
+                        buf = fh.read(_STREAM_CHUNK_BYTES)
+                        if not buf:
+                            break
+                        digest.update(buf)
+
+                os.replace(part_path, dest_path)
+                return StreamDownloadResult(
+                    ok=True,
+                    status="downloaded",
+                    path=dest_path,
+                    final_url=last_url,
+                    size_bytes=written,
+                    sha256=digest.hexdigest(),
+                    content_type=ctype,
+                    content_disposition=cdisp,
+                    http_status=resp.status_code,
+                    note="Downloaded and verified.",
+                )
+        except httpx.HTTPError as exc:
+            last_note = f"Network error fetching {redact_url(url)}: {exc}"
+            if attempt < max_attempts:
+                wait(min(0.5 * (2 ** (attempt - 1)), 4.0))
+                continue
+            _cleanup_part()
+            return StreamDownloadResult(
+                ok=False,
+                status="failed",
+                final_url=last_url,
+                http_status=last_status,
+                note=last_note,
+            )
+        except BaseException:
+            _cleanup_part()
+            raise
+
+    _cleanup_part()
+    return StreamDownloadResult(
+        ok=False,
+        status="failed",
+        final_url=last_url,
+        http_status=last_status,
+        note=last_note,
+    )
+
+
 def download_verified_pdf(
     url: str,
     *,
@@ -277,11 +627,12 @@ def download_verified_pdf(
     Returns `(pdf_bytes_or_none, final_url, note, is_bot_or_auth_blocked)`.
     Strictly ZERO PDF parsing is performed here.
     """
-    resp, net_err = http_get_with_retry(client, url)
+    extra_headers = publisher_request_headers(url)
+    resp, net_err = http_get_with_retry(client, url, headers=extra_headers)
     if resp is None:
-        return None, url, net_err or f"Network error fetching {url}.", False
+        return None, redact_url(url), net_err or f"Network error fetching {redact_url(url)}.", False
 
-    final_url = str(resp.url)
+    final_url = redact_url(str(resp.url))
     if resp.status_code in (401, 403, 406, 451):
         body_sample = ""
         try:
@@ -298,6 +649,15 @@ def download_verified_pdf(
         )
         return None, final_url, note, True
 
+    if resp.status_code == 404:
+        is_nature = "nature.com" in urlsplit(url).netloc.lower()
+        note = (
+            "Nature HTTP 404 (subscription-only / non-OA article; skip publisher direct PDF)"
+            if is_nature
+            else f"HTTP 404 from {final_url}"
+        )
+        return None, final_url, note, False
+
     if resp.status_code != 200:
         return None, final_url, f"HTTP {resp.status_code} from {final_url}", False
 
@@ -312,24 +672,25 @@ def download_verified_pdf(
     if "html" in ctype:
         cand = _extract_citation_pdf_url(resp.text)
         if cand and cand != url:
-            resp2, net_err2 = http_get_with_retry(client, cand)
+            cand_headers = publisher_request_headers(cand)
+            resp2, net_err2 = http_get_with_retry(client, cand, headers=cand_headers)
             if resp2 is not None and resp2.status_code == 200 and len(resp2.content) <= max_bytes:
                 if resp2.content[:5] == b"%PDF-":
                     return (
                         resp2.content,
-                        str(resp2.url),
+                        redact_url(str(resp2.url)),
                         "Verified %PDF- binary via citation_pdf_url.",
                         False,
                     )
             elif resp2 is not None and resp2.status_code in (401, 403, 406, 451):
                 return (
                     None,
-                    str(resp2.url),
+                    redact_url(str(resp2.url)),
                     f"citation_pdf_url returned HTTP {resp2.status_code}",
                     True,
                 )
             elif net_err2:
-                return None, cand, net_err2, False
+                return None, redact_url(cand), net_err2, False
 
     return (
         None,
@@ -416,12 +777,11 @@ def download_oa_pdf_cascade(
             tried_sources.append(source_tag)
         pdf_bytes, final_url, note, is_blocked = download_verified_pdf(url, client=client)
         if pdf_bytes is not None:
-            dest_pdf_path.parent.mkdir(parents=True, exist_ok=True)
-            dest_pdf_path.write_bytes(pdf_bytes)
+            atomic_write_bytes(dest_pdf_path, pdf_bytes)
             return OAPdfDownloadResult(
                 status="downloaded",
                 source=source_tag,
-                url=final_url,
+                url=redact_url(final_url),
                 pdf_path=dest_pdf_path,
                 sha256=hashlib.sha256(pdf_bytes).hexdigest(),
                 size_bytes=len(pdf_bytes),
@@ -482,17 +842,39 @@ def download_oa_pdf_cascade(
                 if hit is not None:
                     return hit
 
-        # 5. bioRxiv / medRxiv direct PDF
+        # 5. bioRxiv / medRxiv direct PDF (+ auto-upgrade to published journal DOI when available)
         if doi and any(doi.startswith(p) for p in BIORXIV_DOI_PREFIXES):
-            bio_url, server_name, bio_abs = resolve_biorxiv_oa_pdf(doi, client=client)
-            if bio_abs and not best_abstract:
-                best_abstract = bio_abs
-            if bio_url:
-                hit = _try_candidate(server_name or "biorxiv", bio_url)
+            bio = resolve_biorxiv_details(doi, client=client)
+            if bio.abstract and not best_abstract:
+                best_abstract = bio.abstract
+            if bio.published_doi:
+                discovered_ids["published_doi"] = bio.published_doi
+                # Prefer published peer-reviewed OA version if bioRxiv is Cloudflare-gated
+                pub_nature = nature_oa_pdf_url_for_doi(bio.published_doi)
+                if unpaywall is not None:
+                    uw_pub = unpaywall.lookup(bio.published_doi)
+                    if uw_pub is not None:
+                        for cand_url in uw_pub.pdf_urls + uw_pub.landing_urls[:2]:
+                            hit = _try_candidate("unpaywall_published", cand_url)
+                            if hit is not None:
+                                return hit
+                if pub_nature:
+                    hit = _try_candidate("nature_oa_published", pub_nature)
+                    if hit is not None:
+                        return hit
+            if bio.pdf_url:
+                hit = _try_candidate(bio.server or "biorxiv", bio.pdf_url)
                 if hit is not None:
                     return hit
 
-        # 6. OpenAlex / PaperRecord `oa_url`
+        # 6. Nature Portfolio direct OA PDF (with UA + Referer; 404 = non-OA, 403 = bot check)
+        nature_pdf = nature_oa_pdf_url_for_doi(doi)
+        if nature_pdf:
+            hit = _try_candidate("nature_oa", nature_pdf)
+            if hit is not None:
+                return hit
+
+        # 7. OpenAlex / PaperRecord `oa_url`
         if paper.oa_url:
             hit = _try_candidate("openalex_oa", paper.oa_url)
             if hit is not None:
@@ -545,8 +927,7 @@ def download_arxiv_latex_source(
                 None,
                 f"arXiv e-print for {arxiv_id} is PDF-only (no LaTeX source available).",
             )
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        dest_path.write_bytes(resp.content)
+        atomic_write_bytes(dest_path, resp.content)
         return True, dest_path, f"Downloaded arXiv LaTeX source ({len(resp.content)} bytes)."
     finally:
         if owns_client:

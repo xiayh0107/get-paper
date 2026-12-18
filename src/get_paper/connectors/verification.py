@@ -19,8 +19,10 @@ challenge, so a "solve then reload" strategy can never converge.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
+from urllib.parse import urlsplit
 
 # ---------------------------------------------------------------------------
 # Evidence vocabularies
@@ -164,6 +166,7 @@ def detect_challenge(
     title: str | None = None,
     body_sample: str | None = None,
     http_status: int | None = None,
+    extra_sso_domains: Iterable[str] | None = None,
 ) -> ChallengeVerdict:
     """Classify an observed page/response.
 
@@ -192,6 +195,20 @@ def detect_challenge(
     marker = _first_match(title_low, HTTP_ERROR_TITLE_MARKERS)
     if marker:
         return ChallengeVerdict("http_error", marker, f"Server refused the request (`{marker}`).")
+
+    if extra_sso_domains and url_low:
+        try:
+            url_host = urlsplit(url_low).netloc.split(":", 1)[0]
+        except Exception:
+            url_host = ""
+        for raw_dom in extra_sso_domains:
+            dom = str(raw_dom or "").strip().lower().rstrip(".")
+            if dom and url_host and (url_host == dom or url_host.endswith(f".{dom}")):
+                return ChallengeVerdict(
+                    "sso",
+                    dom,
+                    f"Page host `{url_host}` matches configured institutional SSO domain `{dom}`.",
+                )
 
     marker = _first_match(url_low, SSO_URL_MARKERS)
     if marker:

@@ -100,6 +100,14 @@ def fetch_command(
         "--prefer-pdf",
         help="Prefer direct OA PDFs (preserving figures in pdfs/) before XML-only channels.",
     ),
+    include_si: bool = typer.Option(
+        False,
+        "--include-si",
+        help=(
+            "Also download publicly accessible supplementary materials into gitignored "
+            "`pdfs/suppl/<citekey>/` (Nature/Springer ESM, Elsevier CDN, Europe PMC)."
+        ),
+    ),
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
@@ -215,6 +223,7 @@ def fetch_command(
                 limit=limit,
                 force=force,
                 prefer_pdf=prefer_pdf,
+                include_si=include_si,
                 dry_run=dry_run,
             )
     finally:
@@ -269,6 +278,7 @@ def fetch_command(
                 "pdf_path": it.pdf_path,
                 "abstract_backfilled": it.abstract_backfilled,
                 "entitlement_note": it.entitlement_note,
+                "supplements": it.supplements,
             }
             for it in outcome.items
         ],
@@ -288,6 +298,8 @@ def fetch_command(
         )
         if outcome.abstracts_backfilled:
             console.print(f"  Backfilled missing abstracts: {outcome.abstracts_backfilled}")
+        if outcome.supplements_count:
+            console.print(f"  Supplements downloaded: {outcome.supplements_count}")
         if outcome.entitlement_gaps_path:
             console.print(f"  Entitlement gaps: {outcome.entitlement_gaps_path}")
         if outcome.run_artifact_path:

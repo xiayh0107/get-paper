@@ -32,6 +32,7 @@ from urllib.parse import quote
 import httpx
 
 from get_paper import __version__
+from get_paper.connectors.elsevier import ELSEVIER_DOI_PREFIXES
 from get_paper.connectors.openalex import normalize_doi, normalize_pmcid
 from get_paper.connectors.verification import (
     DEFAULT_ASSIST_PLAN,
@@ -40,6 +41,7 @@ from get_paper.connectors.verification import (
     detect_challenge,
     normalize_whitespace,
 )
+from get_paper.institution import apply_institution_proxy
 from get_paper.models import PaperRecord
 
 APPLESCRIPT_CHROMIUM_BROWSERS: set[str] = {
@@ -379,7 +381,7 @@ def candidate_pdf_urls_for_paper(
             _add(f"https://www.pnas.org/doi/pdf/{doi}")
         elif doi.startswith("10.1371/"):
             _add(f"https://journals.plos.org/plosone/article/file?id={doi}&type=printable")
-        elif doi.startswith("10.1016/"):
+        elif doi.startswith(ELSEVIER_DOI_PREFIXES):
             pii_raw: str | None = None
             if oa_url:
                 m_pii = re.search(
@@ -431,9 +433,16 @@ def _is_valid_pdf_file(path: Path) -> bool:
         return False
 
 
-def _classify_non_pdf(final_url: str, final_title: str) -> tuple[str, str]:
+def _classify_non_pdf(
+    final_url: str,
+    final_title: str,
+    *,
+    extra_sso_domains: list[str] | tuple[str, ...] | None = None,
+) -> tuple[str, str]:
     """Classify a saved non-PDF page into a stable status + human-readable note."""
-    verdict: ChallengeVerdict = detect_challenge(url=final_url, title=final_title)
+    verdict: ChallengeVerdict = detect_challenge(
+        url=final_url, title=final_title, extra_sso_domains=extra_sso_domains
+    )
     if verdict.is_bot_check:
         return (
             "bot_check_blocked",
@@ -664,6 +673,7 @@ def resolve_challenge_in_tab(
     plan: AssistPlan | None = None,
     allow_click: bool = True,
     on_progress: object | None = None,
+    extra_sso_domains: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[bool, TabState | None, str, float]:
     """Keep the tab alive and try to clear a verification wall, saving the PDF when it clears.
 
@@ -706,7 +716,12 @@ def resolve_challenge_in_tab(
         if state.gone:
             break
 
-        verdict = state.verdict
+        verdict = detect_challenge(
+            url=state.url,
+            title=state.title,
+            body_sample=state.body_sample,
+            extra_sso_domains=extra_sso_domains,
+        )
         # The wall is gone: save immediately, before the page can re-challenge.
         if not verdict.is_bot_check:
             resolved = "clicked" if click_idx > 0 else "auto_pass"
@@ -727,7 +742,10 @@ def resolve_challenge_in_tab(
             if verdict.kind in ("sso", "paywall", "http_error"):
                 return False, state, resolved, time.monotonic() - started
             settled = detect_challenge(
-                url=state.url, title=state.title, body_sample=save.page_sample
+                url=state.url,
+                title=state.title,
+                body_sample=save.page_sample,
+                extra_sso_domains=extra_sso_domains,
             )
             if settled.kind in ("sso", "paywall", "http_error"):
                 return False, state, resolved, time.monotonic() - started
@@ -778,6 +796,8 @@ def save_pdf_via_assisted_browser(
     plan: AssistPlan | None = None,
     allow_click: bool = True,
     keep_tab_on_failure: bool = True,
+    extra_sso_domains: list[str] | tuple[str, ...] | None = None,
+    proxy_url_template: str | None = None,
 ) -> list[BrowserPDFAttempt]:
     """Try each official PDF URL, resolving verification walls in place.
 
@@ -795,7 +815,8 @@ def save_pdf_via_assisted_browser(
             )
         ]
 
-    candidates = candidate_pdf_urls_for_paper(paper, allow_crossref_lookup=True)
+    raw_candidates = candidate_pdf_urls_for_paper(paper, allow_crossref_lookup=True)
+    candidates = [apply_institution_proxy(u, proxy_url_template) for u in raw_candidates]
     if not candidates:
         return [
             BrowserPDFAttempt(
@@ -853,7 +874,10 @@ def save_pdf_via_assisted_browser(
             return attempts
 
         verdict = detect_challenge(
-            url=state.url, title=state.title, body_sample=first_save.page_sample
+            url=state.url,
+            title=state.title,
+            body_sample=first_save.page_sample,
+            extra_sso_domains=extra_sso_domains,
         )
         if verdict.kind in ("sso", "paywall", "http_error"):
             _close_tab(browser_app, tab_id)
@@ -892,6 +916,7 @@ def save_pdf_via_assisted_browser(
             dest_pdf_path=dest_pdf_path,
             plan=plan,
             allow_click=allow_click,
+            extra_sso_domains=extra_sso_domains,
         )
 
         if saved:
@@ -917,6 +942,7 @@ def save_pdf_via_assisted_browser(
         status, note = _classify_non_pdf(
             final_state.url if final_state else state.url,
             final_state.title if final_state else state.title,
+            extra_sso_domains=extra_sso_domains,
         )
         if resolved_by:
             # The verification wall was cleared, so the challenge layer did its job. If the

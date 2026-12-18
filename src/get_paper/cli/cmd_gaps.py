@@ -27,13 +27,19 @@ from get_paper.connectors.browser_fetch import (
     save_pdf_via_assisted_browser,
     supports_native_browser_save,
 )
+from get_paper.connectors.cdp_fetch import (
+    DEFAULT_CDP_URL,
+    save_pdf_via_cdp_browser,
+)
 from get_paper.connectors.verification import DEFAULT_ASSIST_PLAN
 from get_paper.db.repository import Repository
+from get_paper.institution import apply_institution_proxy
 from get_paper.models import FullTextRecord, PaperRecord
 from get_paper.pipelines.fetch import run_fetch_pipeline
 from get_paper.user_config import (
     UserConfigError,
     resolve_effective_browser_prefs,
+    resolve_effective_institution_config,
 )
 
 gaps_app = typer.Typer(
@@ -72,6 +78,8 @@ def compute_browser_dispatch(
     resolved_app: str | None,
     opencli_available: bool,
     native_save_supported: bool | None = None,
+    cdp_url: str | None = None,
+    opencli_profile: str | None = None,
 ) -> dict[str, Any]:
     """Recommend deterministic Layer-2 browser execution strategy honoring user's chosen app."""
     is_chromium = bool(resolved_app and resolved_app.lower() in CHROMIUM_BROWSERS)
@@ -80,6 +88,7 @@ def compute_browser_dispatch(
         if native_save_supported is None
         else native_save_supported
     )
+    profile_flag = f" --profile {opencli_profile}" if opencli_profile else ""
 
     if mode == "zotero":
         return {
@@ -93,26 +102,44 @@ def compute_browser_dispatch(
             "use_host_webview": False,
             "reason": f"Open gap DOIs directly in {resolved_app or 'the system default browser'} using existing login cookies.",
         }
+    if mode == "cdp":
+        target_cdp = cdp_url or DEFAULT_CDP_URL
+        return {
+            "strategy": "cdp_browser_fetch",
+            "fallback": "native_browser_fetch" if can_native_save else "system_browser_open",
+            "use_host_webview": False,
+            "reason": (
+                f"User configured cross-platform CDP mode (`{target_cdp}`): run `get-paper gaps fetch "
+                f"--cdp-url {target_cdp}` to stream verified PDFs via in-page same-origin fetch() "
+                "without exporting cookies (works on macOS, Linux, and Windows)."
+            ),
+        }
     if mode == "opencli":
         return {
             "strategy": "opencli_in_configured_browser"
             if opencli_available
+            else (
+                "cdp_browser_fetch"
+                if cdp_url
+                else ("native_browser_fetch" if can_native_save else "system_browser_open")
+            ),
+            "fallback": "cdp_browser_fetch"
+            if cdp_url
             else ("native_browser_fetch" if can_native_save else "system_browser_open"),
-            "fallback": "native_browser_fetch" if can_native_save else "system_browser_open",
             "use_host_webview": False,
             "reason": (
-                f"Drive running {resolved_app or 'browser'} via `opencli browser` to reuse institutional cookies; "
+                f"Drive running {resolved_app or 'browser'} via `opencli{profile_flag} browser` to reuse institutional cookies; "
                 f"fall back to `get-paper gaps fetch` in {resolved_app or 'the configured browser'} on attach/extension errors."
             ),
         }
 
     # mode == "agent": NEVER override an explicitly chosen desktop browser (e.g. Microsoft Edge)
     # with an isolated cookie-less webview that lacks institutional CARSI/library sessions!
-    if resolved_app:
+    if resolved_app or cdp_url:
         if can_native_save:
             return {
                 "strategy": "native_browser_fetch",
-                "fallback": "system_browser_open",
+                "fallback": "cdp_browser_fetch" if cdp_url else "system_browser_open",
                 "use_host_webview": False,
                 "reason": (
                     f'User configured `{resolved_app}` on macOS: run `get-paper gaps fetch --browser "{resolved_app}"` '
@@ -121,13 +148,24 @@ def compute_browser_dispatch(
                     f"only fall back to `get-paper gaps open` if a publisher truly requires interactive SSO login."
                 ),
             }
+        if cdp_url:
+            return {
+                "strategy": "cdp_browser_fetch",
+                "fallback": "system_browser_open",
+                "use_host_webview": False,
+                "reason": (
+                    f"Cross-platform CDP endpoint configured (`{cdp_url}`): run `get-paper gaps fetch "
+                    f"--cdp-url {cdp_url}` to stream verified PDFs via same-origin fetch() inside your "
+                    "authenticated Chromium session."
+                ),
+            }
         if opencli_available and is_chromium:
             return {
                 "strategy": "opencli_in_configured_browser",
                 "fallback": "system_browser_open",
                 "use_host_webview": False,
                 "reason": (
-                    f"User configured `{resolved_app}`: try `opencli browser` against the running "
+                    f"User configured `{resolved_app}`: try `opencli{profile_flag} browser` against the running "
                     f"`{resolved_app}` session first to reuse existing CARSI/institutional cookies; "
                     f"if `opencli` fails (e.g. attach_failed), immediately open tabs in `{resolved_app}` "
                     "via `get-paper gaps open` instead of an isolated cookie-less webview."
@@ -326,6 +364,7 @@ def gaps_list(
 
     try:
         b_prefs = resolve_effective_browser_prefs()
+        inst_cfg = resolve_effective_institution_config()
     except UserConfigError as exc:
         fail_cli(str(exc), as_json=json_output, code=EXIT_VALIDATION)
 
@@ -338,17 +377,31 @@ def gaps_list(
             missing_pdf=missing_pdf,
         )
 
+    if inst_cfg.proxy_url_template:
+        for it in items:
+            raw_u = it.get("url")
+            if raw_u:
+                it["proxied_url"] = apply_institution_proxy(raw_u, inst_cfg.proxy_url_template)
+
     resolved_app = resolve_browser_app_name(b_prefs.app)
     opencli_available = bool(shutil.which("opencli"))
     dispatch = compute_browser_dispatch(
         mode=b_prefs.mode,
         resolved_app=resolved_app,
         opencli_available=opencli_available,
+        cdp_url=b_prefs.cdp_url,
+        opencli_profile=b_prefs.opencli_profile,
     )
     dl_dir = b_prefs.downloads_dir or "~/Downloads"
     browser_flag = f' --browser "{resolved_app}"' if resolved_app else ""
+    cdp_flag = (
+        f" --cdp-url {b_prefs.cdp_url or DEFAULT_CDP_URL}"
+        if dispatch["strategy"] == "cdp_browser_fetch"
+        else ""
+    )
     fetch_command = (
-        f"get-paper gaps fetch --project-dir {resolved_dir}{browser_flag} --limit 5 --json"
+        f"get-paper gaps fetch --project-dir {resolved_dir}"
+        f"{cdp_flag if dispatch['strategy'] == 'cdp_browser_fetch' else browser_flag} --limit 5 --json"
     )
     open_command = f"get-paper gaps open --project-dir {resolved_dir}{browser_flag} --limit 5"
     ingest_command = (
@@ -368,12 +421,20 @@ def gaps_list(
             "app_source": b_prefs.app_source,
             "downloads_dir": b_prefs.downloads_dir,
             "downloads_dir_source": b_prefs.downloads_dir_source,
+            "cdp_url": b_prefs.cdp_url,
+            "opencli_profile": b_prefs.opencli_profile,
             "opencli_available": opencli_available,
             "native_save_supported": supports_native_browser_save(resolved_app),
             "dispatch": dispatch,
             "fetch_command": fetch_command,
             "open_command": open_command,
             "ingest_command": ingest_command,
+        },
+        "institution": {
+            "portal_url": inst_cfg.portal_url,
+            "auth_type": inst_cfg.auth_type,
+            "sso_domains": list(inst_cfg.sso_domains),
+            "proxy_url_template": inst_cfg.proxy_url_template,
         },
         "items": items,
     }
@@ -443,6 +504,11 @@ def gaps_open(
         max=10,
         help="Max tabs to open at once (hard-capped at 10 to prevent publisher flooding).",
     ),
+    no_proxy: bool = typer.Option(
+        False,
+        "--no-proxy",
+        help="Skip configured `institution.proxy_url_template` URL rewriting.",
+    ),
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
@@ -456,19 +522,22 @@ def gaps_open(
 
     try:
         b_prefs = resolve_effective_browser_prefs(cli_app=browser)
+        inst_cfg = resolve_effective_institution_config()
     except UserConfigError as exc:
         fail_cli(str(exc), as_json=json_output, code=EXIT_VALIDATION)
 
     with Repository.for_project(resolved_dir) as repo:
         items = collect_gap_items(repo, tier=tier, paper_refs=paper, limit=limit)
 
+    proxy_tmpl = None if no_proxy else inst_cfg.proxy_url_template
     opened: list[dict[str, Any]] = []
     errors: list[str] = []
     for it in items:
-        url = it.get("url")
-        if not url:
+        raw_url = it.get("url")
+        if not raw_url:
             errors.append(f"{it['citekey']}: no DOI or OA URL available.")
             continue
+        url = apply_institution_proxy(raw_url, proxy_tmpl)
         if dry_run:
             opened.append(
                 {
@@ -548,6 +617,19 @@ def gaps_fetch(
         "-b",
         help="Override Chromium browser app on macOS (e.g. 'Microsoft Edge', 'Google Chrome', 'Brave Browser', 'Arc').",
     ),
+    cdp_url: str | None = typer.Option(
+        None,
+        "--cdp-url",
+        help=(
+            "Cross-platform Chromium DevTools Protocol endpoint (e.g. 'http://127.0.0.1:9222'). "
+            "Streams PDFs via in-page same-origin fetch() on macOS, Linux, and Windows."
+        ),
+    ),
+    no_proxy: bool = typer.Option(
+        False,
+        "--no-proxy",
+        help="Skip configured `institution.proxy_url_template` URL rewriting.",
+    ),
     limit: int = typer.Option(
         5,
         "--limit",
@@ -597,20 +679,28 @@ def gaps_fetch(
     config = load_project_config(resolved_dir, as_json=json_output)
 
     try:
-        b_prefs = resolve_effective_browser_prefs(cli_app=browser)
+        b_prefs = resolve_effective_browser_prefs(cli_app=browser, cli_cdp_url=cdp_url)
+        inst_cfg = resolve_effective_institution_config()
     except UserConfigError as exc:
         fail_cli(str(exc), as_json=json_output, code=EXIT_VALIDATION)
 
     resolved_app = resolve_browser_app_name(b_prefs.app) or "Microsoft Edge"
-    if not dry_run and not supports_native_browser_save(resolved_app):
+    can_native = supports_native_browser_save(resolved_app)
+    use_cdp = bool(cdp_url or b_prefs.mode == "cdp" or (not can_native and b_prefs.cdp_url))
+    effective_cdp_url = b_prefs.cdp_url or DEFAULT_CDP_URL
+    effective_proxy = None if no_proxy else inst_cfg.proxy_url_template
+
+    if not dry_run and not use_cdp and not can_native:
         fail_cli(
-            f"`get-paper gaps fetch` requires macOS with a Chromium browser "
-            f"(Microsoft Edge, Google Chrome, Brave Browser, Arc, Chromium); got `{resolved_app}` on `{sys.platform}`. "
-            "Use `get-paper gaps open` instead.",
+            f"`get-paper gaps fetch` needs either macOS Chromium native save (got `{resolved_app}` "
+            f"on `{sys.platform}`) or a cross-platform CDP endpoint (`--cdp-url http://127.0.0.1:9222` "
+            "or `get-paper config set browser.cdp_url http://127.0.0.1:9222`). "
+            "Alternatively, use `get-paper gaps open`.",
             as_json=json_output,
             code=EXIT_VALIDATION,
         )
 
+    driver_label = f"CDP ({effective_cdp_url})" if use_cdp else resolved_app
     pdfs_dir = resolved_dir / "pdfs"
     results: list[dict[str, Any]] = []
     fetched_count = 0
@@ -630,14 +720,18 @@ def gaps_fetch(
             if p_rec is None:
                 continue
             ck = p_rec.citekey or p_rec.id
-            candidates = candidate_pdf_urls_for_paper(p_rec)
+            candidates = [
+                apply_institution_proxy(u, effective_proxy)
+                for u in candidate_pdf_urls_for_paper(p_rec)
+            ]
 
             if dry_run:
                 results.append(
                     {
                         "citekey": ck,
                         "doi": p_rec.get_identifier("doi"),
-                        "browser": resolved_app,
+                        "browser": driver_label,
+                        "driver": "cdp" if use_cdp else "applescript",
                         "status": "dry_run",
                         "candidate_urls": candidates,
                         "dest_pdf": str(pdfs_dir / f"{ck}.pdf"),
@@ -648,14 +742,27 @@ def gaps_fetch(
             if idx > 0:
                 time.sleep(delay)
 
-            attempts = save_pdf_via_assisted_browser(
-                paper=p_rec,
-                dest_pdf_path=pdfs_dir / f"{ck}.pdf",
-                browser_app=resolved_app,
-                plan=replace(DEFAULT_ASSIST_PLAN, wait_seconds=assist_wait),
-                allow_click=not no_click,
-                keep_tab_on_failure=not close_blocked_tabs,
-            )
+            if use_cdp:
+                attempts = save_pdf_via_cdp_browser(
+                    paper=p_rec,
+                    dest_pdf_path=pdfs_dir / f"{ck}.pdf",
+                    cdp_url=effective_cdp_url,
+                    assist_wait_seconds=assist_wait,
+                    keep_tab_on_failure=not close_blocked_tabs,
+                    extra_sso_domains=inst_cfg.sso_domains,
+                    proxy_url_template=effective_proxy,
+                )
+            else:
+                attempts = save_pdf_via_assisted_browser(
+                    paper=p_rec,
+                    dest_pdf_path=pdfs_dir / f"{ck}.pdf",
+                    browser_app=resolved_app,
+                    plan=replace(DEFAULT_ASSIST_PLAN, wait_seconds=assist_wait),
+                    allow_click=not no_click,
+                    keep_tab_on_failure=not close_blocked_tabs,
+                    extra_sso_domains=inst_cfg.sso_domains,
+                    proxy_url_template=effective_proxy,
+                )
             attempt = _best_attempt(attempts)
 
             if attempt.status in (
@@ -692,13 +799,13 @@ def gaps_fetch(
                         {
                             "citekey": ck,
                             "doi": p_rec.get_identifier("doi"),
-                            "browser": resolved_app,
+                            "browser": driver_label,
                             "status": "pdf_archived",
                             "pdf_path": str(attempt.pdf_path),
                             "char_count": existing_ft.char_count,
                             "final_url": attempt.final_url,
                             "note": (
-                                f"Archived original PDF via {resolved_app} ({attempt.pdf_path.name}) "
+                                f"Archived original PDF via {driver_label} ({attempt.pdf_path.name}) "
                                 f"alongside existing {existing_ft.source} full text ({existing_ft.char_count} chars)."
                             ),
                         }
@@ -722,13 +829,13 @@ def gaps_fetch(
                         {
                             "citekey": ck,
                             "doi": p_rec.get_identifier("doi"),
-                            "browser": resolved_app,
+                            "browser": driver_label,
                             "status": "fetched" if ingested_ok else "extract_failed",
                             "pdf_path": str(attempt.pdf_path),
                             "char_count": char_count,
                             "final_url": attempt.final_url,
                             "note": (
-                                f"Saved via {resolved_app} ({attempt.pdf_path.name}) and ingested ({char_count} chars)."
+                                f"Saved via {driver_label} ({attempt.pdf_path.name}) and ingested ({char_count} chars)."
                                 if ingested_ok
                                 else (
                                     ingest.items[0].entitlement_note
@@ -744,7 +851,7 @@ def gaps_fetch(
                     {
                         "citekey": ck,
                         "doi": p_rec.get_identifier("doi"),
-                        "browser": resolved_app,
+                        "browser": driver_label,
                         "status": attempt.status,
                         "pdf_path": None,
                         "char_count": 0,
@@ -756,7 +863,8 @@ def gaps_fetch(
     payload = {
         "ok": True,
         "dry_run": dry_run,
-        "browser_app": resolved_app,
+        "browser_app": driver_label,
+        "driver": "cdp" if use_cdp else "applescript",
         "requested": len(results),
         "fetched": fetched_count,
         "not_fetched": blocked_count,
@@ -768,7 +876,7 @@ def gaps_fetch(
 
     verb = "Dry-run preview" if dry_run else "Browser PDF fetch complete"
     console.print(
-        f"[bold green]{verb}[/bold green] via `{resolved_app}` "
+        f"[bold green]{verb}[/bold green] via `{driver_label}` "
         f"(requested={len(results)}, fetched={fetched_count}, remaining={blocked_count})"
     )
     if results:
@@ -864,6 +972,16 @@ def gaps_resume(
         "-b",
         help="Override Chromium browser app on macOS (e.g. 'Microsoft Edge', 'Google Chrome').",
     ),
+    cdp_url: str | None = typer.Option(
+        None,
+        "--cdp-url",
+        help="Cross-platform Chromium DevTools Protocol endpoint (e.g. 'http://127.0.0.1:9222').",
+    ),
+    no_proxy: bool = typer.Option(
+        False,
+        "--no-proxy",
+        help="Skip configured `institution.proxy_url_template` URL rewriting.",
+    ),
     limit: int = typer.Option(
         5,
         "--limit",
@@ -898,19 +1016,26 @@ def gaps_resume(
     config = load_project_config(resolved_dir, as_json=json_output)
 
     try:
-        b_prefs = resolve_effective_browser_prefs(cli_app=browser)
+        b_prefs = resolve_effective_browser_prefs(cli_app=browser, cli_cdp_url=cdp_url)
+        inst_cfg = resolve_effective_institution_config()
     except UserConfigError as exc:
         fail_cli(str(exc), as_json=json_output, code=EXIT_VALIDATION)
 
     resolved_app = resolve_browser_app_name(b_prefs.app) or "Microsoft Edge"
-    if not supports_native_browser_save(resolved_app):
+    can_native = supports_native_browser_save(resolved_app)
+    use_cdp = bool(cdp_url or b_prefs.mode == "cdp" or (not can_native and b_prefs.cdp_url))
+    effective_cdp_url = b_prefs.cdp_url or DEFAULT_CDP_URL
+    effective_proxy = None if no_proxy else inst_cfg.proxy_url_template
+
+    if not use_cdp and not can_native:
         fail_cli(
-            f"`get-paper gaps resume` requires macOS with a Chromium browser; "
-            f"got `{resolved_app}` on `{sys.platform}`.",
+            f"`get-paper gaps resume` requires macOS Chromium native save (got `{resolved_app}` "
+            f"on `{sys.platform}`) or `--cdp-url http://127.0.0.1:9222`.",
             as_json=json_output,
             code=EXIT_VALIDATION,
         )
 
+    driver_label = f"CDP ({effective_cdp_url})" if use_cdp else resolved_app
     pdfs_dir = resolved_dir / "pdfs"
     plan = replace(DEFAULT_ASSIST_PLAN, wait_seconds=assist_wait)
     results: list[dict[str, Any]] = []
@@ -930,13 +1055,25 @@ def gaps_resume(
             if idx > 0:
                 time.sleep(delay)
 
-            attempts = save_pdf_via_assisted_browser(
-                paper=p_rec,
-                dest_pdf_path=pdfs_dir / f"{ck}.pdf",
-                browser_app=resolved_app,
-                plan=plan,
-                allow_click=not no_click,
-            )
+            if use_cdp:
+                attempts = save_pdf_via_cdp_browser(
+                    paper=p_rec,
+                    dest_pdf_path=pdfs_dir / f"{ck}.pdf",
+                    cdp_url=effective_cdp_url,
+                    assist_wait_seconds=assist_wait,
+                    extra_sso_domains=inst_cfg.sso_domains,
+                    proxy_url_template=effective_proxy,
+                )
+            else:
+                attempts = save_pdf_via_assisted_browser(
+                    paper=p_rec,
+                    dest_pdf_path=pdfs_dir / f"{ck}.pdf",
+                    browser_app=resolved_app,
+                    plan=plan,
+                    allow_click=not no_click,
+                    extra_sso_domains=inst_cfg.sso_domains,
+                    proxy_url_template=effective_proxy,
+                )
             attempt = _best_attempt(attempts)
 
             if attempt.status == "saved" and attempt.pdf_path is not None:
@@ -989,7 +1126,8 @@ def gaps_resume(
 
     payload = {
         "ok": True,
-        "browser_app": resolved_app,
+        "browser_app": driver_label,
+        "driver": "cdp" if use_cdp else "applescript",
         "attempted": len(results),
         "fetched": fetched_count,
         "still_blocked": still_blocked,
@@ -1000,7 +1138,7 @@ def gaps_resume(
         return
 
     console.print(
-        f"[bold green]Verification resume complete[/bold green] via `{resolved_app}` "
+        f"[bold green]Verification resume complete[/bold green] via `{driver_label}` "
         f"(attempted={len(results)}, fetched={fetched_count}, still_blocked={still_blocked})"
     )
     if results:

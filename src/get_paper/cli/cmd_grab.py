@@ -102,6 +102,14 @@ def grab_command(
         "--include-latex",
         help="Also download arXiv LaTeX source archives (`<citekey>_src.tar.gz`) when available.",
     ),
+    include_si: bool = typer.Option(
+        False,
+        "--include-si",
+        help=(
+            "Also download publicly accessible supplementary materials into `suppl/<citekey>/` "
+            "(Nature/Springer ESM, Elsevier open CDN, Europe PMC)."
+        ),
+    ),
     force: bool = typer.Option(
         False,
         "--force",
@@ -168,6 +176,7 @@ def grab_command(
                 limit=limit,
                 download_pdf=not no_pdf,
                 include_latex=include_latex,
+                include_si=include_si,
                 force=force,
                 dry_run=dry_run,
                 openalex=oa_conn,
@@ -195,6 +204,7 @@ def grab_command(
             "blocked": outcome.blocked_count,
             "not_found": outcome.not_found_count,
             "latex_downloaded": outcome.latex_count,
+            "si_files_downloaded": outcome.si_files_count,
         },
         "warnings": outcome.warnings,
         "artifacts": {
@@ -218,6 +228,9 @@ def grab_command(
                 "pdf_sha256": it.pdf_sha256,
                 "pdf_bytes": it.pdf_bytes,
                 "latex_path": it.latex_path,
+                "si_status": it.si_status,
+                "supplements": it.supplements,
+                "external_links": it.external_links,
                 "sources": it.sources_used,
                 "note": it.note,
             }
@@ -235,6 +248,7 @@ def grab_command(
         f"  Downloaded: {outcome.downloaded_count} | Cached: {outcome.cached_count} | "
         f"Metadata-only: {outcome.metadata_only_count} | Blocked: {outcome.blocked_count} | "
         f"Not found: {outcome.not_found_count}"
+        + (f" | Supplements: {outcome.si_files_count}" if include_si else "")
     )
     if outcome.meta_json_path:
         console.print(f"  Metadata: {outcome.meta_json_path}")

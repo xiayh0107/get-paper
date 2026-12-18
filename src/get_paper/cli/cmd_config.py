@@ -9,6 +9,7 @@ from rich.table import Table
 
 from get_paper.cli.common import EXIT_VALIDATION, console, emit_json, fail_cli
 from get_paper.config import CONFIG_FILENAME, ConfigError, load_config
+from get_paper.institution import infer_institution_from_url
 from get_paper.user_config import (
     SUPPORTED_CONFIG_KEYS,
     UserConfigError,
@@ -18,12 +19,14 @@ from get_paper.user_config import (
     mask_secret,
     resolve_effective_browser_prefs,
     resolve_effective_elsevier_auth,
+    resolve_effective_institution_config,
     resolve_effective_ncbi_auth,
     resolve_effective_openalex_auth,
     resolve_effective_s2_auth,
     resolve_effective_springer_auth,
     resolve_effective_unpaywall_email,
     resolve_effective_wiley_auth,
+    save_user_config,
     set_user_config_value,
     unset_user_config_value,
     user_config_path,
@@ -275,6 +278,10 @@ def config_show(
         user_config=user_cfg,
         config_path=target,
     )
+    eff_inst = resolve_effective_institution_config(
+        user_config=user_cfg,
+        config_path=target,
+    )
     eff_s2 = resolve_effective_s2_auth(
         user_config=user_cfg,
         config_path=target,
@@ -358,6 +365,14 @@ def config_show(
                 "mode": user_cfg.browser.mode,
                 "app": user_cfg.browser.app,
                 "downloads_dir": user_cfg.browser.downloads_dir,
+                "cdp_url": user_cfg.browser.cdp_url,
+                "opencli_profile": user_cfg.browser.opencli_profile,
+            },
+            "institution": {
+                "portal_url": user_cfg.institution.portal_url,
+                "auth_type": user_cfg.institution.auth_type,
+                "sso_domains": list(user_cfg.institution.sso_domains),
+                "proxy_url_template": user_cfg.institution.proxy_url_template,
             },
             "s2": {
                 "api_key": stored_s2_key,
@@ -424,6 +439,20 @@ def config_show(
                 "app_source": eff_browser.app_source,
                 "downloads_dir": eff_browser.downloads_dir,
                 "downloads_dir_source": eff_browser.downloads_dir_source,
+                "cdp_url": eff_browser.cdp_url,
+                "cdp_url_source": eff_browser.cdp_url_source,
+                "opencli_profile": eff_browser.opencli_profile,
+                "opencli_profile_source": eff_browser.opencli_profile_source,
+            },
+            "institution": {
+                "portal_url": eff_inst.portal_url,
+                "portal_url_source": eff_inst.portal_url_source,
+                "auth_type": eff_inst.auth_type,
+                "auth_type_source": eff_inst.auth_type_source,
+                "sso_domains": list(eff_inst.sso_domains),
+                "sso_domains_source": eff_inst.sso_domains_source,
+                "proxy_url_template": eff_inst.proxy_url_template,
+                "proxy_url_template_source": eff_inst.proxy_url_template_source,
             },
             "s2": {
                 "api_key": eff_s2_key,
@@ -576,6 +605,44 @@ def config_show(
         user_cfg.browser.downloads_dir or "(unset)",
     )
     table.add_row(
+        "browser.cdp_url",
+        eff_browser.cdp_url or "(unset)",
+        eff_browser.cdp_url_source,
+        user_cfg.browser.cdp_url or "(unset)",
+    )
+    table.add_row(
+        "browser.opencli_profile",
+        eff_browser.opencli_profile or "(unset)",
+        eff_browser.opencli_profile_source,
+        user_cfg.browser.opencli_profile or "(unset)",
+    )
+    table.add_row(
+        "institution.portal_url",
+        eff_inst.portal_url or "(unset)",
+        eff_inst.portal_url_source,
+        user_cfg.institution.portal_url or "(unset)",
+    )
+    table.add_row(
+        "institution.auth_type",
+        eff_inst.auth_type or "(unset)",
+        eff_inst.auth_type_source,
+        user_cfg.institution.auth_type or "(unset)",
+    )
+    table.add_row(
+        "institution.sso_domains",
+        ", ".join(eff_inst.sso_domains) if eff_inst.sso_domains else "(unset)",
+        eff_inst.sso_domains_source,
+        ", ".join(user_cfg.institution.sso_domains)
+        if user_cfg.institution.sso_domains
+        else "(unset)",
+    )
+    table.add_row(
+        "institution.proxy_url_template",
+        eff_inst.proxy_url_template or "(unset)",
+        eff_inst.proxy_url_template_source,
+        user_cfg.institution.proxy_url_template or "(unset)",
+    )
+    table.add_row(
         "s2.api_key",
         eff_s2_key or "(unset)",
         eff_s2.api_key_source,
@@ -596,3 +663,67 @@ def config_show(
         user_cfg.unpaywall.email or "(unset)",
     )
     console.print(table)
+
+
+@config_app.command("infer-institution")
+def config_infer_institution(
+    url: str = typer.Argument(
+        ...,
+        help="Your institution's library portal, CAS/CARSI login, EZproxy, or WebVPN URL.",
+    ),
+    save: bool = typer.Option(
+        False,
+        "--save",
+        help="Persist inferred `[institution]` settings into ~/.config/get-paper/config.toml.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON output."),
+) -> None:
+    """Infer institutional auth type, SSO domains, and proxy template from a library resource URL."""
+    try:
+        inferred = infer_institution_from_url(url)
+    except ValueError as exc:
+        fail_cli(str(exc), as_json=json_output, code=EXIT_VALIDATION)
+
+    saved_path: str | None = None
+    if save:
+        try:
+            target = user_config_path()
+            cfg = load_user_config(target)
+            cfg.institution.portal_url = inferred.resource_entry_url
+            cfg.institution.auth_type = inferred.auth_type
+            cfg.institution.sso_domains = list(inferred.sso_domains)
+            if inferred.proxy_url_template:
+                cfg.institution.proxy_url_template = inferred.proxy_url_template
+            save_user_config(cfg, target)
+            saved_path = str(target)
+        except (UserConfigError, OSError) as exc:
+            fail_cli(
+                f"Failed to save institution config: {exc}",
+                as_json=json_output,
+                code=EXIT_VALIDATION,
+            )
+
+    payload = {
+        "ok": True,
+        "saved": bool(saved_path),
+        "path": saved_path,
+        "inferred": inferred.to_dict(),
+    }
+    if json_output:
+        emit_json(payload)
+        return
+
+    header = (
+        f"[bold green]Saved inferred institutional config[/bold green] → {saved_path}"
+        if saved_path
+        else "[bold]Inferred Institutional Access Route[/bold] (pass `--save` to persist)"
+    )
+    console.print(header)
+    console.print(f"  Entry Type:     {inferred.entry_type}")
+    console.print(f"  Auth Type:      {inferred.auth_type}")
+    console.print(f"  SSO Domains:    {', '.join(inferred.sso_domains) or '(none)'}")
+    if inferred.service_host:
+        console.print(f"  Callback Host:  {inferred.service_host}")
+    if inferred.proxy_url_template:
+        console.print(f"  Proxy Template: {inferred.proxy_url_template}")
+    console.print(f"  Note:           {inferred.notes}")

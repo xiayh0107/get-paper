@@ -50,11 +50,15 @@ get-paper config set elsevier.api_key
 get-paper config set wiley.tdm_token
 get-paper config set springer.api_key       # free /openaccess/jats (add springer.api_metric for TDM /xmldata/jats)
 
-# Optional: selectable browser channel for remaining institutional PDF gaps
-get-paper config set browser.mode agent            # agent | opencli | system | zotero
+# Optional: selectable browser channel & cross-platform CDP for remaining institutional PDF gaps
+get-paper config set browser.mode agent            # agent | cdp | opencli | system | zotero
 get-paper config set browser.app "Google Chrome"   # Arc | Safari | Firefox | Microsoft Edge | Brave Browser
 get-paper config set browser.downloads_dir "~/Downloads"
-# Inspect effective auth sources & browser prefs (secrets masked by default)
+# Optional: cross-platform Chromium CDP endpoint (macOS / Linux / Windows) for same-origin PDF fetch
+get-paper config set browser.cdp_url "http://127.0.0.1:9222"
+# Optional: infer institutional SSO domains / EZproxy template from your library portal URL (zero hardcoded presets)
+get-paper config infer-institution "https://ezproxy.university.edu/login" --save
+# Inspect effective auth sources, browser prefs & institution config (secrets masked by default)
 get-paper config show
 ```
 
@@ -83,12 +87,13 @@ npx skills add xiayh0107/get-paper -g
 
 ## Quick Grab (Zero Workspace Required)
 
-Download verified legal OA PDFs + `meta.json` + `references.bib` immediately without initializing a project (strictly legal OA cascade: arXiv → Unpaywall → PMC OA → Semantic Scholar → bioRxiv/medRxiv → OpenAlex OA; zero downstream PDF parsing):
+Download verified legal OA PDFs + optional public supplementary materials (`--include-si` → `suppl/<citekey>/`) + redacted `meta.json` + `references.bib` immediately without initializing a project (strictly legal OA cascade: arXiv → Unpaywall → PMC OA → Semantic Scholar → bioRxiv/medRxiv with published-DOI auto-upgrade → Nature OA direct → OpenAlex OA; zero downstream PDF parsing):
 
 ```bash
-# By arXiv ID, DOI, PMID, PMCID, or OpenAlex ID (optional --include-latex for arXiv source)
+# By arXiv ID, DOI, PMID, PMCID, or OpenAlex ID (optional --include-latex or --include-si)
 get-paper grab 1706.03762 10.1038/s41586-021-03819-2 --out ./papers
 get-paper grab 1706.03762 --include-latex --out ./papers
+get-paper grab 10.1038/s41586-021-03819-2 --include-si --out ./papers
 
 # By exact/near-exact paper title
 get-paper grab --title "Attention Is All You Need" --out ./papers

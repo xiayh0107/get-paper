@@ -8,7 +8,6 @@ arXiv LaTeX source archives, and writes `meta.json` + `references.bib` — stric
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,10 +20,15 @@ from get_paper.connectors.oa_cascade import (
     UnpaywallResolver,
     download_arxiv_latex_source,
     download_oa_pdf_cascade,
+    nature_oa_pdf_url_for_doi,
 )
 from get_paper.connectors.openalex import OpenAlexConnector
 from get_paper.connectors.pubmed import PubMedConnector
 from get_paper.connectors.semantic_scholar import SemanticScholarConnector
+from get_paper.connectors.supplements import (
+    download_public_supplements,
+    plan_supplement_channels,
+)
 from get_paper.db.repository import generate_base_citekey
 from get_paper.exporters.bibtex import export_bibtex
 from get_paper.models import Identifier, PaperRecord, utc_now_iso
@@ -33,6 +37,16 @@ from get_paper.pipelines.add import (
     resolve_ref_across_sources,
     resolve_title_across_sources,
 )
+from get_paper.redact import atomic_write_json, redact_url
+
+_CJK_RE = re.compile(r"[\u3400-\u9fff]")
+_CNKI_URL_RE = re.compile(r"(?:^|\.)cnki\.(?:net|com\.cn)(?:[/:?#]|$)", re.IGNORECASE)
+
+
+def looks_chinese_or_cnki(text: str) -> bool:
+    """Return True when input contains CJK characters or points to a CNKI URL."""
+    s = (text or "").strip()
+    return bool(s and (_CJK_RE.search(s) or _CNKI_URL_RE.search(s)))
 
 
 def _allocate_unique_citekey(paper: PaperRecord, used: set[str]) -> str:
@@ -74,6 +88,9 @@ class GrabPaperItem:
     pdf_sha256: str | None = None
     pdf_bytes: int = 0
     latex_path: str | None = None
+    si_status: str = "skipped"
+    supplements: list[dict[str, Any]] = field(default_factory=list)
+    external_links: list[str] = field(default_factory=list)
     sources_used: str = ""
     note: str = ""
 
@@ -89,6 +106,7 @@ class GrabOutcome:
     blocked_count: int = 0
     not_found_count: int = 0
     latex_count: int = 0
+    si_files_count: int = 0
     meta_json_path: Path | None = None
     bibtex_path: Path | None = None
     warnings: list[str] = field(default_factory=list)
@@ -110,6 +128,7 @@ def run_grab_pipeline(
     limit: int = 10,
     download_pdf: bool = True,
     include_latex: bool = False,
+    include_si: bool = False,
     force: bool = False,
     dry_run: bool = False,
     openalex: OpenAlexConnector | None = None,
@@ -137,6 +156,15 @@ def run_grab_pipeline(
     for raw in refs or []:
         if not raw or not raw.strip():
             continue
+        if _CNKI_URL_RE.search(raw.strip()):
+            outcome.not_found_count += 1
+            msg = (
+                "CNKI URL detected: retrieve Chinese literature via your institutional CNKI portal "
+                "and ingest downloaded PDFs with `get-paper fetch --source local_pdf`."
+            )
+            outcome.warnings.append(f"{raw.strip()}: {msg}")
+            outcome.items.append(GrabPaperItem(ref=raw.strip(), status="not_found", note=msg))
+            continue
         _, val, matched, sources = resolve_ref_across_sources(
             raw,
             openalex=openalex,
@@ -146,11 +174,14 @@ def run_grab_pipeline(
         )
         if not matched:
             outcome.not_found_count += 1
+            note_nf = "Could not resolve identifier across configured metadata sources."
+            if looks_chinese_or_cnki(raw):
+                note_nf += " Chinese literature detected — use your institutional CNKI portal."
             outcome.items.append(
                 GrabPaperItem(
                     ref=val or raw.strip(),
                     status="not_found",
-                    note="Could not resolve identifier across configured metadata sources.",
+                    note=note_nf,
                 )
             )
             continue
@@ -172,11 +203,18 @@ def run_grab_pipeline(
         )
         if paper is None:
             outcome.not_found_count += 1
+            note_t = "No high-confidence title match found (>= 0.85 similarity)."
+            if looks_chinese_or_cnki(t):
+                note_t = (
+                    "Chinese title not matched in international metadata APIs (OpenAlex/S2/arXiv). "
+                    "Retrieve via your institutional CNKI portal and ingest with `get-paper fetch --source local_pdf`."
+                )
+                outcome.warnings.append(f"{t.strip()}: {note_t}")
             outcome.items.append(
                 GrabPaperItem(
                     ref=t.strip(),
                     status="not_found",
-                    note="No high-confidence title match found (>= 0.85 similarity).",
+                    note=note_t,
                 )
             )
             continue
@@ -256,8 +294,12 @@ def run_grab_pipeline(
                 planned_sources.append("pmc_oa")
             if s2 is not None:
                 planned_sources.append("semantic_scholar")
+            if nature_oa_pdf_url_for_doi(doi):
+                planned_sources.append("nature_oa")
             if paper_ck.oa_url:
                 planned_sources.append("openalex_oa")
+            si_channels = plan_supplement_channels(paper_ck) if include_si else []
+            si_note = f" SI channels: [{', '.join(si_channels) or 'none'}]." if include_si else ""
             outcome.items.append(
                 GrabPaperItem(
                     ref=ref_label,
@@ -271,8 +313,12 @@ def run_grab_pipeline(
                     pmcid=pmcid,
                     oa_source=",".join(planned_sources) or "none",
                     pdf_path=str(resolved_out / f"{ck}.pdf") if download_pdf else None,
+                    si_status="dry_run" if include_si else "skipped",
                     sources_used="+".join(sources),
-                    note=f"Dry-run: would try OA cascade [{', '.join(planned_sources) or 'none'}].",
+                    note=(
+                        f"Dry-run: would try OA cascade [{', '.join(planned_sources) or 'none'}]."
+                        f"{si_note}"
+                    ),
                 )
             )
             continue
@@ -353,6 +399,25 @@ def run_grab_pipeline(
             else:
                 outcome.warnings.append(f"{ck}: {tex_note}")
 
+        si_status = "skipped"
+        si_entries: list[dict[str, Any]] = []
+        external_links: list[str] = []
+        if include_si:
+            si_dir = resolved_out / "suppl" / ck
+            si_out = download_public_supplements(
+                paper_ck,
+                dest_dir=si_dir,
+                client=http_client,
+                force=force,
+            )
+            si_status = si_out.status
+            si_entries = [sf.to_manifest_dict(base_dir=resolved_out) for sf in si_out.files]
+            external_links = list(si_out.external_links)
+            if si_out.files:
+                outcome.si_files_count += len(si_out.files)
+            for w in si_out.warnings:
+                outcome.warnings.append(f"{ck} [SI]: {w}")
+
         outcome.items.append(
             GrabPaperItem(
                 ref=ref_label,
@@ -365,11 +430,14 @@ def run_grab_pipeline(
                 pmid=pmid,
                 pmcid=pmcid,
                 oa_source=oa_source,
-                pdf_url=pdf_url,
+                pdf_url=redact_url(pdf_url) if pdf_url else None,
                 pdf_path=pdf_path_str,
                 pdf_sha256=pdf_sha256,
                 pdf_bytes=pdf_size,
                 latex_path=latex_path_str,
+                si_status=si_status,
+                supplements=si_entries,
+                external_links=external_links,
                 sources_used="+".join(sources),
                 note=note,
             )
@@ -390,14 +458,17 @@ def run_grab_pipeline(
                 "identifiers": {i.id_type: i.id_value for i in paper_ck.identifiers},
                 "is_oa": paper_ck.is_oa,
                 "oa_status": paper_ck.oa_status,
-                "oa_url": paper_ck.oa_url,
+                "oa_url": redact_url(paper_ck.oa_url) if paper_ck.oa_url else None,
                 "download_status": item_status,
                 "oa_source": oa_source,
-                "pdf_url": pdf_url,
+                "pdf_url": redact_url(pdf_url) if pdf_url else None,
                 "pdf_file": Path(pdf_path_str).name if pdf_path_str else None,
                 "pdf_sha256": pdf_sha256,
                 "pdf_bytes": pdf_size,
                 "latex_file": Path(latex_path_str).name if latex_path_str else None,
+                "si_status": si_status,
+                "supplements": si_entries,
+                "external_links": external_links,
                 "metadata_sources": sources,
                 "note": note,
             }
@@ -412,10 +483,7 @@ def run_grab_pipeline(
             "count": len(meta_entries),
             "papers": meta_entries,
         }
-        meta_path.write_text(
-            json.dumps(meta_payload, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(meta_path, meta_payload, redact=True)
         outcome.meta_json_path = meta_path
         outcome.bibtex_path = export_bibtex(outcome.papers, resolved_out / "references.bib")
 

@@ -55,7 +55,8 @@ Choose the right workflow immediately instead of forcing a full review workspace
    Helpful optional keys: `openalex.mailto` (also feeds Unpaywall & NCBI fallback),
    `openalex.api_key`, `ncbi.api_key` (10 req/s PubMed & PMC), `s2.api_key` (5 req/s Semantic
    Scholar), `unpaywall.email`, institutional publisher keys (`[elsevier]`, `[wiley]`,
-   `[springer]`), and `[browser]` (`mode`, `app`, `downloads_dir` — e.g. `"Microsoft Edge"`).
+   `[springer]`), `[browser]` (`mode`, `app`, `downloads_dir`, `cdp_url`, `opencli_profile`), and
+   optional `[institution]` (`get-paper config infer-institution <library-url> --save`).
    Never pass `--reveal` to `get-paper config show` or write plaintext API keys into `literature.yml`.
 3. Always pass `--json` when invoking commands programmatically so you parse structured outputs
    and warnings cleanly.
@@ -65,16 +66,20 @@ Choose the right workflow immediately instead of forcing a full review workspace
 ## Mode A: Quick Grab — Zero-Workspace One-Shot Download
 
 Resolves papers and downloads verified `%PDF-` binaries via the legal OA cascade (**arXiv →
-Unpaywall → NCBI/Europe PMC OA → Semantic Scholar → bioRxiv/medRxiv → OpenAlex OA**) alongside
-`meta.json` and `references.bib` — with **zero PDF parsing** and idempotent caching. See
-[references/arxiv-and-oa-guide.md](./references/arxiv-and-oa-guide.md) for full recipes.
+Unpaywall → NCBI/Europe PMC OA → Semantic Scholar → bioRxiv/medRxiv (+ published DOI auto-upgrade)
+→ Nature OA direct → OpenAlex OA**) alongside `meta.json` and `references.bib` — with **zero PDF
+parsing**, atomic writes, and idempotent caching. Pass `--include-si` to also archive publicly
+accessible supplementary materials (`suppl/<citekey>/`) from Nature/Springer ESM, Elsevier's open
+CDN, and Europe PMC. See [references/arxiv-and-oa-guide.md](./references/arxiv-and-oa-guide.md) for
+full recipes.
 
 ```bash
 # By DOI, arXiv ID (new or legacy), PMID, PMCID, OpenAlex ID, or URL
 get-paper grab 1706.03762 10.1038/s41586-021-03819-2 --out ./papers --json
 
-# Include arXiv LaTeX source archive (<citekey>_src.tar.gz)
+# Include arXiv LaTeX source archive (<citekey>_src.tar.gz) or public supplementary materials (suppl/)
 get-paper grab 1706.03762 --include-latex --out ./papers --json
+get-paper grab 10.1038/s41586-021-03819-2 --include-si --out ./papers --json
 
 # By exact/near-exact paper title (similarity >= 0.85 guard)
 get-paper grab --title "Attention Is All You Need" --out ./papers --json
@@ -204,6 +209,7 @@ Read the query guides when crafting complex queries:
    get-paper gaps list --project-dir <dir> --tier must_read --json
    get-paper gaps list --project-dir <dir> --tier all --missing-pdf --json
    get-paper gaps fetch --project-dir <dir> --browser "Microsoft Edge" --limit 5 --json
+   get-paper gaps fetch --project-dir <dir> --cdp-url http://127.0.0.1:9222 --limit 5 --json
    get-paper gaps fetch --project-dir <dir> --browser "Microsoft Edge" --missing-pdf --tier all --limit 5 --json
    get-paper gaps verify --project-dir <dir> --json
    get-paper gaps resume --project-dir <dir> --limit 5 --json
@@ -272,8 +278,8 @@ get-paper watch --project-dir <dir> --weekly --since-days 7 --json
 
 | Action | Command |
 | :--- | :--- |
-| Manage user credentials & browser | `get-paper config init` / `get-paper config show --json` / `get-paper config path` |
-| One-shot download (PDF + meta + BibTeX) | `get-paper grab <id-or-doi> --out ./papers --json` / `get-paper grab --query "<q>" --source arxiv --limit 10 --json` |
+| Manage user credentials, browser & institution | `get-paper config init` / `get-paper config show --json` / `get-paper config infer-institution <url> --save` |
+| One-shot download (PDF + SI + meta + BibTeX) | `get-paper grab <id-or-doi> --include-si --out ./papers --json` / `get-paper grab --query "<q>" --source arxiv --limit 10 --json` |
 | Universal lookup (PMID/DOI/arXiv/title) | `get-paper lookup <id> --format bibtex` / `get-paper lookup --title "<title>" --json` |
 | Multi-source exploratory search | `get-paper search "<query>" --source openalex --dry-run --json` (`--source pubmed` / `arxiv` / `s2`) |
 | Initialize review workspace | `get-paper init <dir> --project <name> --question "<q>" --query "<q>" --json` |

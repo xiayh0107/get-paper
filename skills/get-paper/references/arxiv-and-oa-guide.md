@@ -16,6 +16,9 @@ get-paper grab 10.1038/s41586-021-03819-2 arXiv:2301.07041 37292480 --out ./pape
 # Download arXiv PDF + LaTeX source archive (<citekey>_src.tar.gz)
 get-paper grab 1706.03762 --include-latex --out ./papers --json
 
+# Download verified OA PDF + publicly accessible supplementary materials (suppl/<citekey>/)
+get-paper grab 10.1038/s41586-021-03819-2 --include-si --out ./papers --json
+
 # Resolve & download by exact/near-exact paper title (similarity >= 0.85 guard)
 get-paper grab --title "Attention Is All You Need" --out ./papers --json
 
@@ -38,7 +41,8 @@ get-paper grab 1706.03762 --no-pdf --out ./papers --json
 
 - `<citekey>.pdf` — verified `%PDF-` binary (cached idempotently; skipped on re-run unless `--force`)
 - `<citekey>_src.tar.gz` — arXiv LaTeX source archive (only with `--include-latex`)
-- `meta.json` — structured manifest (citekey, authors, abstract, all resolved IDs, OA source, SHA-256, local filenames)
+- `suppl/<citekey>/` — verified public supplementary materials (`.pdf`/`.docx`/`.xlsx`/`.zip`/etc., created only with `--include-si` when public SI files exist; external code repos like GitHub/Zenodo are recorded separately in `external_links`)
+- `meta.json` — redacted, atomically written manifest (citekey, authors, abstract, all resolved IDs, OA source, SHA-256, local filenames, `supplements`)
 - `references.bib` — deterministic BibTeX (with `doi`, `eprint`, `archivePrefix = {arXiv}`, `pmid`, `pmcid`)
 
 If a paper is paywalled and has no legal OA copy (`status: "metadata_only"` or `"blocked"`), `grab` still writes its verified metadata and BibTeX. Escalate to a full workspace (`get-paper init` + `add` + institutional TDM / configured browser `gaps fetch`) when campus access is needed.
@@ -55,8 +59,14 @@ If a paper is paywalled and has no legal OA copy (`status: "metadata_only"` or `
 3. **Unpaywall v2** (open repositories — PMC, arXiv, Zenodo, HAL, institutional repos — ranked ahead of publisher landing pages; uses `unpaywall.email` or `openalex.mailto`)
 4. **NCBI PMC OA / Europe PMC PDF render** (when `pmcid` is known or discovered)
 5. **Semantic Scholar** (`openAccessPdf.url`, also discovers linked `arxiv_id` / `pmcid`)
-6. **bioRxiv / medRxiv** (latest versioned `.full.pdf` via official `api.biorxiv.org`)
-7. **OpenAlex / record `oa_url`** (follows `<meta name="citation_pdf_url">` when landing page is HTML)
+6. **bioRxiv / medRxiv** (latest versioned `.full.pdf` via official `api.biorxiv.org`; also inspects `published` DOI to auto-upgrade to the peer-reviewed OA version when preprints are Cloudflare-gated)
+7. **Nature Portfolio direct OA PDF** (`nature.com/articles/<id>.pdf` with browser-compatible UA + article Referer; triages HTTP 404 as subscription-only non-OA vs HTTP 403 as anti-bot)
+8. **OpenAlex / record `oa_url`** (follows `<meta name="citation_pdf_url">` when landing page is HTML)
+
+### Public Supplementary Materials (`--include-si`, zero login)
+1. **Springer Nature / Nature Portfolio ESM** (`media.springernature.com`, `static-content.nature.com` links extracted from public article HTML)
+2. **Elsevier Open Asset CDN** (`ars.els-cdn.com/content/image/1-s2.0-<PII>-mmc<N>.<ext>` probed via lightweight `HEAD` across `.pdf`/`.docx`/`.xlsx`/`.zip`)
+3. **Europe PMC Supplementary Files REST Archive** (`ebi.ac.uk/europepmc/webservices/rest/<PMCID>/supplementaryFiles`, unpacked with zip-slip protection & magic-byte validation)
 
 ### In `get-paper fetch` (Workspace full-text & archival PDFs)
 1. **Local user PDFs** (`pdfs/` + `browser.downloads_dir`, zero-rename matching)

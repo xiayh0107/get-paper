@@ -27,6 +27,7 @@ from get_paper.connectors.oa_cascade import (
 from get_paper.connectors.openalex import normalize_doi
 from get_paper.connectors.semantic_scholar import SemanticScholarConnector
 from get_paper.connectors.springer import SpringerNatureConnector
+from get_paper.connectors.supplements import download_public_supplements, plan_supplement_channels
 from get_paper.connectors.wiley import WileyTDMConnector
 from get_paper.db.repository import Repository
 from get_paper.models import FullTextRecord, PaperRecord, RunRecord, utc_now_iso
@@ -106,6 +107,7 @@ class FetchPaperItem:
     pdf_path: str | None = None
     abstract_backfilled: bool = False
     entitlement_note: str = ""
+    supplements: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -120,6 +122,7 @@ class FetchOutcome:
     failed_count: int = 0
     challenge_queued_count: int = 0
     abstracts_backfilled: int = 0
+    supplements_count: int = 0
     quota_exceeded: bool = False
     entitlement_gaps_path: Path | None = None
     run_artifact_path: Path | None = None
@@ -183,6 +186,7 @@ def run_fetch_pipeline(
     limit: int = 20,
     force: bool = False,
     prefer_pdf: bool = False,
+    include_si: bool = False,
     dry_run: bool = False,
 ) -> FetchOutcome:
     """Resolve compliant full text for queued or named papers with policy & quota auditing."""
@@ -299,6 +303,18 @@ def run_fetch_pipeline(
                 and (project_dir / existing_ft.local_path).is_file()
                 and (not prefer_pdf or bool(existing_ft.pdf_path))
             ):
+                si_entries: list[dict[str, Any]] = []
+                if include_si and not dry_run:
+                    ck_si = paper.citekey or paper.id
+                    si_out = download_public_supplements(
+                        paper,
+                        dest_dir=project_dir / "pdfs" / "suppl" / ck_si,
+                        client=oa_client,
+                        force=force,
+                    )
+                    si_entries = [sf.to_manifest_dict(base_dir=project_dir) for sf in si_out.files]
+                    if si_out.files:
+                        outcome.supplements_count += len(si_out.files)
                 outcome.skipped_cached_count += 1
                 outcome.items.append(
                     FetchPaperItem(
@@ -314,6 +330,7 @@ def run_fetch_pipeline(
                         pdf_path=existing_ft.pdf_path,
                         abstract_backfilled=False,
                         entitlement_note=f"Already fetched ({existing_ft.source}); pass --force to re-fetch.",
+                        supplements=si_entries,
                     )
                 )
                 continue
@@ -379,6 +396,10 @@ def run_fetch_pipeline(
                     planned_channels.append("biorxiv")
                 if source in ("auto", "oa") and paper.is_oa and paper.oa_url:
                     planned_channels.append("openalex_oa")
+                si_note = ""
+                if include_si:
+                    si_ch = plan_supplement_channels(paper)
+                    si_note = f"; SI channels: {', '.join(si_ch) or 'none'}"
                 outcome.items.append(
                     FetchPaperItem(
                         paper_id=paper.id,
@@ -391,7 +412,9 @@ def run_fetch_pipeline(
                         char_count=0,
                         local_path=None,
                         abstract_backfilled=False,
-                        entitlement_note=f"Would attempt channels: {', '.join(planned_channels) or 'none'}",
+                        entitlement_note=(
+                            f"Would attempt channels: {', '.join(planned_channels) or 'none'}{si_note}"
+                        ),
                     )
                 )
                 continue
@@ -500,6 +523,21 @@ def run_fetch_pipeline(
             if ft_rec.status != "fetched":
                 gap_pairs.append((paper, ft_rec))
 
+            si_entries_item: list[dict[str, Any]] = []
+            if include_si:
+                ck_si = paper.citekey or paper.id
+                si_out = download_public_supplements(
+                    paper,
+                    dest_dir=project_dir / "pdfs" / "suppl" / ck_si,
+                    client=oa_client,
+                    force=force,
+                )
+                si_entries_item = [sf.to_manifest_dict(base_dir=project_dir) for sf in si_out.files]
+                if si_out.files:
+                    outcome.supplements_count += len(si_out.files)
+                for w in si_out.warnings:
+                    run.warnings.append(f"{ck_si} [SI]: {w}")
+
             outcome.items.append(
                 FetchPaperItem(
                     paper_id=paper.id,
@@ -514,6 +552,7 @@ def run_fetch_pipeline(
                     pdf_path=ft_rec.pdf_path,
                     abstract_backfilled=backfilled,
                     entitlement_note=ft_rec.entitlement_note,
+                    supplements=si_entries_item,
                 )
             )
 
@@ -537,6 +576,7 @@ def run_fetch_pipeline(
         "failed": outcome.failed_count,
         "challenge_queued": outcome.challenge_queued_count,
         "abstracts_backfilled": outcome.abstracts_backfilled,
+        "supplements_downloaded": outcome.supplements_count,
         "dry_run": dry_run,
     }
 

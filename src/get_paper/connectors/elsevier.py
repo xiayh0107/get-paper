@@ -22,6 +22,23 @@ from get_paper.scheduler.rate_limiter import (
 
 ELSEVIER_BASE_URL = "https://api.elsevier.com"
 
+#: Elsevier & clinical imprint DOI prefixes hosted on ScienceDirect.
+ELSEVIER_DOI_PREFIXES: tuple[str, ...] = (
+    "10.1016/",  # Elsevier / Cell Press / Lancet
+    "10.1053/",  # W.B. Saunders / Elsevier
+    "10.1067/",  # Mosby / Elsevier
+    "10.1072/",  # Elsevier
+    "10.1097/",  # Clinical imprint overlaps
+    "10.1205/",  # IChemE / Elsevier
+    "10.1383/",  # Medicine Publishing / Elsevier
+    "10.1532/",  # Elsevier
+    "10.1588/",  # Elsevier
+    "10.1600/",  # Elsevier
+    "10.1618/",  # Elsevier
+    "10.2016/",  # Elsevier
+    "10.3168/",  # Journal of Dairy Science / Elsevier
+)
+
 # Preprint-only DOI prefixes never hosted on ScienceDirect (skip in auto mode to save quota)
 NON_ELSEVIER_PREPRINT_PREFIXES = (
     "10.48550/",  # arXiv
@@ -290,6 +307,11 @@ class ElsevierConnector:
             return response
 
         raise RuntimeError(f"Elsevier request failed after retries: {last_exc}")
+
+    @staticmethod
+    def is_elsevier_doi(doi: str | None) -> bool:
+        norm = normalize_doi(doi) or ""
+        return any(norm.startswith(prefix) for prefix in ELSEVIER_DOI_PREFIXES)
 
     @staticmethod
     def is_preprint_skip_doi(doi: str) -> bool:

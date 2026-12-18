@@ -880,6 +880,7 @@ def http_get_with_retry(
     client: httpx.Client,
     url: str,
     *,
+    headers: dict[str, str] | None = None,
     attempts: int = DEFAULT_RETRY_ATTEMPTS,
     sleep: Callable[[float], None] | None = None,
 ) -> tuple[httpx.Response | None, str]:
@@ -894,7 +895,7 @@ def http_get_with_retry(
     resp: httpx.Response | None = None
     for attempt in range(1, max(1, attempts) + 1):
         try:
-            resp = client.get(url)
+            resp = client.get(url, headers=headers) if headers else client.get(url)
         except httpx.HTTPError as exc:
             last_error = f"Network error fetching {url}: {exc}"
             if attempt >= attempts:

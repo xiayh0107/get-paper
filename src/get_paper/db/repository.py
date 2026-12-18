@@ -25,6 +25,7 @@ from get_paper.models import (
     RunRecord,
     utc_now_iso,
 )
+from get_paper.redact import atomic_write_json
 
 CITEKEY_STOPWORDS = {
     "a",
@@ -763,9 +764,7 @@ class Repository:
         ).fetchall()
         payload = run.model_dump(mode="json")
         payload["api_usage"] = [dict(r) for r in usage_rows]
-        out_path.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+        atomic_write_json(out_path, payload, redact=True)
         return out_path
 
     def record_api_usage(self, usage: ApiUsageRecord) -> None:

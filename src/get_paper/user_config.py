@@ -17,10 +17,12 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from get_paper.institution import VALID_INSTITUTION_AUTH_TYPES, normalize_sso_domains
+
 USER_CONFIG_ENV_VAR = "GET_PAPER_CONFIG"
 USER_CONFIG_DIR_NAME = "get-paper"
 USER_CONFIG_FILENAME = "config.toml"
-VALID_BROWSER_MODES = ("agent", "opencli", "system", "zotero")
+VALID_BROWSER_MODES = ("agent", "cdp", "opencli", "system", "zotero")
 
 SUPPORTED_CONFIG_KEYS: dict[str, dict[str, Any]] = {
     "openalex.mailto": {
@@ -133,7 +135,7 @@ SUPPORTED_CONFIG_KEYS: dict[str, dict[str, Any]] = {
         "field": "mode",
         "type": "str",
         "secret": False,
-        "description": "Browser channel for institutional PDF gaps: agent | opencli | system | zotero.",
+        "description": "Browser channel for institutional PDF gaps: agent | cdp | opencli | system | zotero.",
     },
     "browser.app": {
         "section": "browser",
@@ -148,6 +150,48 @@ SUPPORTED_CONFIG_KEYS: dict[str, dict[str, Any]] = {
         "type": "str",
         "secret": False,
         "description": "Default directory to scan for downloaded/Zotero PDFs (e.g. '~/Downloads' or '~/Zotero/storage').",
+    },
+    "browser.cdp_url": {
+        "section": "browser",
+        "field": "cdp_url",
+        "type": "str",
+        "secret": False,
+        "description": "Optional Chromium DevTools Protocol URL (e.g. 'http://127.0.0.1:9222') for cross-platform same-origin PDF fetch.",
+    },
+    "browser.opencli_profile": {
+        "section": "browser",
+        "field": "opencli_profile",
+        "type": "str",
+        "secret": False,
+        "description": "Optional `opencli profile list` profile ID when multiple Browser Bridge profiles are connected.",
+    },
+    "institution.portal_url": {
+        "section": "institution",
+        "field": "portal_url",
+        "type": "str",
+        "secret": False,
+        "description": "Library electronic resources portal or institutional login entry URL (set via `config infer-institution`).",
+    },
+    "institution.auth_type": {
+        "section": "institution",
+        "field": "auth_type",
+        "type": "str",
+        "secret": False,
+        "description": "Inferred institutional auth type: cas | shibboleth | ezproxy | webvpn | custom.",
+    },
+    "institution.sso_domains": {
+        "section": "institution",
+        "field": "sso_domains",
+        "type": "str_list",
+        "secret": False,
+        "description": "Comma-separated institutional SSO/proxy hostnames recognized as login walls (e.g. 'cas.uni.edu,idp.uni.edu').",
+    },
+    "institution.proxy_url_template": {
+        "section": "institution",
+        "field": "proxy_url_template",
+        "type": "str",
+        "secret": False,
+        "description": "Optional EZproxy/WebVPN URL template with `{url}` or `{url_encoded}` placeholder.",
     },
     "s2.api_key": {
         "section": "s2",
@@ -245,8 +289,10 @@ class UserBrowserConfig(BaseModel):
     mode: str | None = None
     app: str | None = None
     downloads_dir: str | None = None
+    cdp_url: str | None = None
+    opencli_profile: str | None = None
 
-    @field_validator("mode", "app", "downloads_dir", mode="before")
+    @field_validator("mode", "app", "downloads_dir", "cdp_url", "opencli_profile", mode="before")
     @classmethod
     def _strip_empty_strings(cls, value: Any) -> Any:
         return _clean_optional_str(value)
@@ -262,6 +308,57 @@ class UserBrowserConfig(BaseModel):
                 f"Unsupported browser.mode '{value}'. Choose from: {', '.join(VALID_BROWSER_MODES)}"
             )
         return low
+
+    @field_validator("cdp_url")
+    @classmethod
+    def _validate_cdp_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.startswith(("http://", "https://")):
+            raise ValueError(
+                f"browser.cdp_url must start with http:// or https:// (e.g. 'http://127.0.0.1:9222'); got {value!r}"
+            )
+        return value.rstrip("/")
+
+
+class UserInstitutionConfig(BaseModel):
+    portal_url: str | None = None
+    auth_type: str | None = None
+    sso_domains: list[str] = Field(default_factory=list)
+    proxy_url_template: str | None = None
+
+    @field_validator("portal_url", "auth_type", "proxy_url_template", mode="before")
+    @classmethod
+    def _strip_empty_strings(cls, value: Any) -> Any:
+        return _clean_optional_str(value)
+
+    @field_validator("auth_type")
+    @classmethod
+    def _validate_auth_type(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        low = value.lower()
+        if low not in VALID_INSTITUTION_AUTH_TYPES:
+            raise ValueError(
+                f"Unsupported institution.auth_type '{value}'. Choose from: {', '.join(VALID_INSTITUTION_AUTH_TYPES)}"
+            )
+        return low
+
+    @field_validator("sso_domains", mode="before")
+    @classmethod
+    def _normalize_domains(cls, value: Any) -> list[str]:
+        return normalize_sso_domains(value)
+
+    @field_validator("proxy_url_template")
+    @classmethod
+    def _validate_proxy_template(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if "{url}" not in value and "{url_encoded}" not in value:
+            raise ValueError(
+                "institution.proxy_url_template must include `{url}` or `{url_encoded}` placeholder."
+            )
+        return value
 
 
 class UserS2Config(BaseModel):
@@ -294,6 +391,7 @@ class UserConfig(BaseModel):
     springer: UserSpringerConfig = Field(default_factory=UserSpringerConfig)
     ncbi: UserNcbiConfig = Field(default_factory=UserNcbiConfig)
     browser: UserBrowserConfig = Field(default_factory=UserBrowserConfig)
+    institution: UserInstitutionConfig = Field(default_factory=UserInstitutionConfig)
     s2: UserS2Config = Field(default_factory=UserS2Config)
     unpaywall: UserUnpaywallConfig = Field(default_factory=UserUnpaywallConfig)
 
@@ -495,6 +593,14 @@ def render_user_config_toml(cfg: UserConfig) -> str:
             f"mode = {_format_toml_value(cfg.browser.mode or '')}",
             f"app = {_format_toml_value(cfg.browser.app or '')}",
             f"downloads_dir = {_format_toml_value(cfg.browser.downloads_dir or '')}",
+            f"cdp_url = {_format_toml_value(cfg.browser.cdp_url or '')}",
+            f"opencli_profile = {_format_toml_value(cfg.browser.opencli_profile or '')}",
+            "",
+            "[institution]",
+            f"portal_url = {_format_toml_value(cfg.institution.portal_url or '')}",
+            f"auth_type = {_format_toml_value(cfg.institution.auth_type or '')}",
+            f"sso_domains = {_format_toml_value(cfg.institution.sso_domains)}",
+            f"proxy_url_template = {_format_toml_value(cfg.institution.proxy_url_template or '')}",
             "",
             "[s2]",
             f"api_key = {_format_toml_value(cfg.s2.api_key or '')}",
@@ -590,6 +696,8 @@ def set_user_config_value(
             parsed_value = float(raw_value.strip())
         except ValueError as exc:
             raise UserConfigError(f"Invalid float value for '{key}': {raw_value!r}") from exc
+    elif spec["type"] == "str_list":
+        parsed_value = normalize_sso_domains(raw_value)
     else:
         parsed_value = raw_value.strip()
 
@@ -617,7 +725,8 @@ def unset_user_config_value(
     target = path or user_config_path()
     cfg = load_user_config(target)
     data = cfg.model_dump()
-    data.setdefault(spec["section"], {})[spec["field"]] = None
+    empty_val: Any = [] if spec["type"] == "str_list" else None
+    data.setdefault(spec["section"], {})[spec["field"]] = empty_val
     updated = UserConfig.model_validate(data)
     save_user_config(updated, target)
     return target, updated
@@ -1010,6 +1119,10 @@ class EffectiveBrowserPrefs:
     downloads_dir_source: str
     config_path: Path
     config_exists: bool
+    cdp_url: str | None = None
+    cdp_url_source: str = "unset"
+    opencli_profile: str | None = None
+    opencli_profile_source: str = "unset"
 
 
 def resolve_effective_browser_prefs(
@@ -1017,6 +1130,8 @@ def resolve_effective_browser_prefs(
     cli_mode: str | None = None,
     cli_app: str | None = None,
     cli_downloads_dir: str | None = None,
+    cli_cdp_url: str | None = None,
+    cli_opencli_profile: str | None = None,
     user_config: UserConfig | None = None,
     config_path: Path | None = None,
 ) -> EffectiveBrowserPrefs:
@@ -1062,6 +1177,28 @@ def resolve_effective_browser_prefs(
     else:
         dl, dl_src = None, "unset"
 
+    c_cdp = _clean_optional_str(cli_cdp_url)
+    env_cdp = _clean_optional_str(os.environ.get("GET_PAPER_BROWSER_CDP_URL"))
+    if c_cdp:
+        cdp, cdp_src = c_cdp.rstrip("/"), "cli"
+    elif env_cdp:
+        cdp, cdp_src = env_cdp.rstrip("/"), "env:GET_PAPER_BROWSER_CDP_URL"
+    elif loaded.browser.cdp_url:
+        cdp, cdp_src = loaded.browser.cdp_url.rstrip("/"), "user_config"
+    else:
+        cdp, cdp_src = None, "unset"
+
+    c_prof = _clean_optional_str(cli_opencli_profile)
+    env_prof = _clean_optional_str(os.environ.get("GET_PAPER_OPENCLI_PROFILE"))
+    if c_prof:
+        prof, prof_src = c_prof, "cli"
+    elif env_prof:
+        prof, prof_src = env_prof, "env:GET_PAPER_OPENCLI_PROFILE"
+    elif loaded.browser.opencli_profile:
+        prof, prof_src = loaded.browser.opencli_profile, "user_config"
+    else:
+        prof, prof_src = None, "unset"
+
     return EffectiveBrowserPrefs(
         mode=mode,
         mode_source=mode_src,
@@ -1069,6 +1206,84 @@ def resolve_effective_browser_prefs(
         app_source=app_src,
         downloads_dir=dl,
         downloads_dir_source=dl_src,
+        cdp_url=cdp,
+        cdp_url_source=cdp_src,
+        opencli_profile=prof,
+        opencli_profile_source=prof_src,
+        config_path=target,
+        config_exists=_safe_exists(target),
+    )
+
+
+@dataclass(frozen=True)
+class EffectiveInstitutionConfig:
+    portal_url: str | None
+    portal_url_source: str
+    auth_type: str | None
+    auth_type_source: str
+    sso_domains: tuple[str, ...]
+    sso_domains_source: str
+    proxy_url_template: str | None
+    proxy_url_template_source: str
+    config_path: Path
+    config_exists: bool
+
+
+def resolve_effective_institution_config(
+    *,
+    user_config: UserConfig | None = None,
+    config_path: Path | None = None,
+) -> EffectiveInstitutionConfig:
+    """Resolve optional user-configured institutional access metadata (portal, SSO domains, proxy)."""
+    target = config_path or user_config_path()
+    implicit_default = config_path is None and not os.environ.get(USER_CONFIG_ENV_VAR, "").strip()
+    loaded = (
+        user_config
+        if user_config is not None
+        else load_user_config(target, ignore_permission_error=implicit_default)
+    )
+
+    env_portal = _clean_optional_str(os.environ.get("GET_PAPER_INSTITUTION_PORTAL_URL"))
+    if env_portal:
+        portal, portal_src = env_portal, "env:GET_PAPER_INSTITUTION_PORTAL_URL"
+    elif loaded.institution.portal_url:
+        portal, portal_src = loaded.institution.portal_url, "user_config"
+    else:
+        portal, portal_src = None, "unset"
+
+    if loaded.institution.auth_type:
+        auth_type, auth_src = loaded.institution.auth_type, "user_config"
+    else:
+        auth_type, auth_src = None, "unset"
+
+    env_sso = _clean_optional_str(os.environ.get("GET_PAPER_INSTITUTION_SSO_DOMAINS"))
+    if env_sso:
+        sso_domains = tuple(normalize_sso_domains(env_sso))
+        sso_src = "env:GET_PAPER_INSTITUTION_SSO_DOMAINS"
+    elif loaded.institution.sso_domains:
+        sso_domains = tuple(loaded.institution.sso_domains)
+        sso_src = "user_config"
+    else:
+        sso_domains = ()
+        sso_src = "unset"
+
+    env_proxy = _clean_optional_str(os.environ.get("GET_PAPER_INSTITUTION_PROXY_TEMPLATE"))
+    if env_proxy:
+        proxy_tmpl, proxy_src = env_proxy, "env:GET_PAPER_INSTITUTION_PROXY_TEMPLATE"
+    elif loaded.institution.proxy_url_template:
+        proxy_tmpl, proxy_src = loaded.institution.proxy_url_template, "user_config"
+    else:
+        proxy_tmpl, proxy_src = None, "unset"
+
+    return EffectiveInstitutionConfig(
+        portal_url=portal,
+        portal_url_source=portal_src,
+        auth_type=auth_type,
+        auth_type_source=auth_src,
+        sso_domains=sso_domains,
+        sso_domains_source=sso_src,
+        proxy_url_template=proxy_tmpl,
+        proxy_url_template_source=proxy_src,
         config_path=target,
         config_exists=_safe_exists(target),
     )
